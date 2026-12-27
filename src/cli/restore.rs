@@ -3,11 +3,10 @@
 //! Restores files to a point in time, with a pre-restore safety snapshot.
 
 use chrono::Utc;
-use std::fs;
 use std::io::{self, IsTerminal};
 use std::path::Path;
 
-use super::{format_local_time, parse_time_spec};
+use super::{format_local_time, parse_time_spec, restore_apply};
 use crate::cli::OutputFormat;
 use crate::engine::Engine;
 use crate::error::UnfError;
@@ -209,13 +208,13 @@ pub fn run(
     }
 
     // Create a pre-restore safety snapshot
-    create_safety_snapshot(&engine)?;
+    restore_apply::create_safety_snapshot(project_root, &engine)?;
 
     // Now perform the actual restore
     let mut actually_restored = Vec::new();
     for file_path in restored_files {
         if let Some(target_snapshot) = target_state.get(&file_path) {
-            restore_file(&engine, &file_path, target_snapshot)?;
+            restore_apply::restore_file(project_root, &engine, &file_path, target_snapshot)?;
             actually_restored.push(file_path);
         }
     }
@@ -307,63 +306,10 @@ pub fn run_session(
     run(project_root, &at_spec, file_filter, dry_run, yes, format)
 }
 
-/// Restores a single file from the CAS to disk.
-fn restore_file(
-    engine: &Engine,
-    file_path: &str,
-    snapshot: &crate::types::Snapshot,
-) -> Result<(), UnfError> {
-    // Load content from CAS
-    let content = engine.load_content(&snapshot.content_hash)?;
-
-    // Write to disk
-    let engine_root = std::env::current_dir().map_err(|e| {
-        UnfError::InvalidArgument(format!("Failed to get current directory: {}", e))
-    })?;
-    let full_path = engine_root.join(file_path);
-
-    // Create parent directories if needed
-    if let Some(parent) = full_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            UnfError::InvalidArgument(format!("Failed to create directories: {}", e))
-        })?;
-    }
-
-    // Write the file
-    fs::write(&full_path, &content).map_err(|e| {
-        UnfError::InvalidArgument(format!("Failed to write file {}: {}", file_path, e))
-    })?;
-
-    Ok(())
-}
-
-/// Creates a safety snapshot of all currently tracked files.
-///
-/// This is done before any restore operation to ensure the user can recover
-/// if the restore goes wrong.
-fn create_safety_snapshot(engine: &Engine) -> Result<(), UnfError> {
-    // Get all currently tracked files
-    let current_files = engine.get_all_tracked_files()?;
-
-    // Create a snapshot for each currently tracked file
-    for file_path in current_files {
-        // Check if the file still exists
-        let engine_root = std::env::current_dir().map_err(|e| {
-            UnfError::InvalidArgument(format!("Failed to get current directory: {}", e))
-        })?;
-        let full_path = engine_root.join(&file_path);
-        if full_path.exists() && full_path.is_file() {
-            // Snapshot the current state
-            engine.create_snapshot(&file_path, EventType::Modify)?;
-        }
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::thread;
     use std::time::Duration as StdDuration;
     use tempfile::TempDir;

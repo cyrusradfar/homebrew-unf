@@ -19,6 +19,7 @@ pub mod prune_advice;
 pub mod recap;
 pub mod restart;
 pub mod restore;
+mod restore_apply;
 pub mod session;
 pub mod status;
 pub mod status_report;
