@@ -5,21 +5,21 @@ class Unf < Formula
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://downloads.unfudged.io/releases/v0.21.4/unf-v0.21.4-aarch64-apple-darwin.tar.gz"
-      sha256 "e4dd0592118c3c6edb20099b654ebab1f76159965ab39b7087325d1413773c85"
+      url "https://downloads.unfudged.io/releases/v0.22.0/unf-v0.22.0-aarch64-apple-darwin.tar.gz"
+      sha256 "4d3a9eac0ccca97200d94da7af9b24152e430a9ee79a1f70932bb28273f03d9b"
     else
-      url "https://downloads.unfudged.io/releases/v0.21.4/unf-v0.21.4-x86_64-apple-darwin.tar.gz"
-      sha256 "54514e1310b78029c1970e7bc9c55a00f6e99b00db14a8f15993786335649e42"
+      url "https://downloads.unfudged.io/releases/v0.22.0/unf-v0.22.0-x86_64-apple-darwin.tar.gz"
+      sha256 "3edd606212f36190575c3ed475588583db06c642e729fb3e6971882449252adf"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://downloads.unfudged.io/releases/v0.21.4/unf-v0.21.4-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "8d16eea0b98546727787d56f30bf01921c2c4ea1f0ff40e85cad03142630b2b8"
+      url "https://downloads.unfudged.io/releases/v0.22.0/unf-v0.22.0-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "2f58416c61867da9bc6b10329054be2d6c685f894135b6d2973a013e88237297"
     else
-      url "https://downloads.unfudged.io/releases/v0.21.4/unf-v0.21.4-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "fdf79b1c6613d9b1307422f9cd988686c425579d4f5f772f5e54d6eee4516695"
+      url "https://downloads.unfudged.io/releases/v0.22.0/unf-v0.22.0-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "30feab262c7e1ee260b91ff162cb1ab3a34c6b0117cc8ec7fd0a91895c5bb775"
     end
   end
 
