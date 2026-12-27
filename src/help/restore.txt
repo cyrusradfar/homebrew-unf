@@ -1,3 +1,5 @@
+Restores files, symlinks, and Unix permission bits to a point in time.
+
 Examples:
   unf restore --at 5m -y              Restore all files to 5 minutes ago
   unf restore --at 5m src/main.rs -y  Restore a single file
@@ -12,7 +14,8 @@ prompt to stop an unwanted restore in those contexts. Use --dry-run first
 to see what changes.
 
 UNF always takes a safety snapshot before it restores. You can get the
-previous state back.
+previous state back. Files created after the target time are skipped and
+kept.
 
 Time formats: 5m (minutes), 2h (hours), 1d (days),
               "2026-08-25 21:10:03" (local), or 2026-08-25T21:10:03Z (UTC)

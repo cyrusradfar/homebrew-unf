@@ -72,7 +72,7 @@ unf restore --at 10m         # Roll back to 10 minutes ago
 | `unf log --global` | Timeline across every watched project, not just this one |
 | `unf log --global --include-project <path>` | Restrict a global log to specific projects (repeatable) |
 | `unf log --global --exclude-project <path>` | Drop specific projects from a global log (repeatable) |
-| `unf restore --at <time>` | Restore files to a point in time |
+| `unf restore --at <time>` | Restore files and symlinks to a point in time |
 | `unf restore --at <time> <file>` | Restore a specific file |
 | `unf cat --at <time> <file>` | Print a file's contents at a point in time |
 | `unf list` | List all watched projects |
@@ -100,6 +100,8 @@ trailing offset as a flag.
 - **SQLite metadata** — Timestamps, paths, and hashes in SQLite with WAL mode for concurrent access.
 - **Smart batching** — 3-second debounce window prevents rapid saves from bloating storage, with a 15-second maximum hold so a sustained burst still gets recorded as it happens.
 - **Text-only** — Binary files are detected and skipped. Only text snapshots are kept.
+- **Symlinks** — Symlinks are recorded by target path and restored as symlinks; UNF does not follow them. Path filters apply to the link path.
+- **Permissions** — On macOS and Linux, Unix permission bits (including the executable bit) are stored with regular files and restored.
 - **Respects `.gitignore`** — Files your `.gitignore` excludes are not recorded, and hidden dotfiles are skipped. Run `unf watch --force-watch-gitignore` to record them anyway. The setting stays on for that project until you run plain `unf watch` again. Warning: secrets in ignored files, such as `.env.local`, go into the recording.
 - **Excluded directories** — UNF skips `.git`, `node_modules`, `target`, `.next`, `__pycache__`, `.venv`, `venv`, `.tox`, `dist`, and `build` in every project. These directories are large and they change on every build. Run `unf watch --unignore-dir target` to record one of them in a project; repeat the flag for more. UNF skips `.git` as a whole directory, and the flag refuses that bare name. Recording git's object store while git rewrites it could damage the repository.
 - **Git paths** — Git does not track the files inside `.git`, so git cannot recover them. UNF records three of them on request: `unf watch --unignore-dir .git/hooks`, `--unignore-dir .git/config`, and `--unignore-dir .git/info/exclude`. Use this when an agent writes a hook or changes a remote. Every other path inside `.git` stays refused, and the flag gives you the reason. `.git/objects` holds gigabytes that git rewrites constantly. A restore of a stale `.git/refs` entry would point the repository at the wrong commit. `.git/index`, `.git/logs`, and `.git/modules` are refused too. UNF refuses them twice: once in the flag, and again in the recorder, so an edited settings file cannot record the object store.

@@ -1,6 +1,6 @@
 Filesystem flight recorder — never lose a file change again.
 
-UNF continuously captures every text-based file change in real-time.
+UNF continuously captures every text-based file change and symlink in real-time.
 If something goes wrong, rewind to any point in time.
 
 Quick start:

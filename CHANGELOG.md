@@ -6,7 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+### Added
+- **Symlinks are recorded and restored as symlinks.** A symlink's target path is stored instead of following the link, and `unf restore` recreates the link with the same target. Path filters apply to the link path. Schema v4 adds `file_kind` and `file_mode`; existing databases migrate on open and old snapshots restore content as before.
 ### Fixed
+- **Restoring a file now keeps its Unix permission bits, including the executable bit.** Modes are stored with each regular-file snapshot and applied on restore. A permission-only change (for example, `chmod +x`) is now recorded even when the file content is unchanged.
 - **A `.gitignore` directory pattern now excludes everything beneath it, as git does.** A bare entry such as `/whtree/currentinstall` (no trailing slash, no wildcard) only took effect for files directly inside that directory; anything nested deeper, like `whtree/currentinstall/cache.typescript/x.js`, was still recorded. The filter checked the file and its immediate parent only. It now checks every ancestor directory, so the `/*` workaround is no longer needed. Fixes [#7](https://github.com/cyrusradfar/homebrew-unf/issues/7).
 
 ## [0.21.4] - 2026-10-31
