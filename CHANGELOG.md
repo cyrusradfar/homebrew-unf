@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+## [0.22.0] - 2026-12-27
 ### Added
 - **Symlinks are recorded and restored as symlinks.** A symlink's target path is stored instead of following the link, and `unf restore` recreates the link with the same target. Path filters apply to the link path. Schema v4 adds `file_kind` and `file_mode`; existing databases migrate on open and old snapshots restore content as before.
 ### Fixed
