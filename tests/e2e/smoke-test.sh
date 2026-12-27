@@ -153,6 +153,9 @@ echo "version one" > file1.txt
 echo "hello world" > file2.txt
 mkdir -p src
 echo "fn main() {}" > src/main.rs
+printf '#!/bin/sh\necho run\n' > run.sh
+chmod +x run.sh
+ln -s file1.txt link.md
 
 echo "Waiting for debounce + processing..."
 sleep 5
@@ -184,7 +187,7 @@ echo "=== Test 6: Modify and delete in project A ==="
 cd "$TEST_ROOT/project-a" || fail "Modify A" "Cannot cd to project-a"
 
 echo "version two" > file1.txt
-rm file2.txt
+rm file2.txt run.sh link.md
 
 echo "Waiting for debounce + processing..."
 sleep 5
@@ -325,6 +328,19 @@ fi
 FILE2_CONTENT=$(cat file2.txt)
 if [[ "$FILE2_CONTENT" != "hello world" ]]; then
   fail "Restore A" "file2.txt has wrong content: $FILE2_CONTENT"
+fi
+
+# Verify executable mode was restored
+if [[ ! -x run.sh ]]; then
+  fail "Restore A" "run.sh did not keep its executable bit"
+fi
+
+# Verify symlink was restored as a symlink
+if [[ ! -L link.md ]]; then
+  fail "Restore A" "link.md was not restored as a symlink"
+fi
+if [[ "$(readlink link.md)" != "file1.txt" ]]; then
+  fail "Restore A" "link.md has wrong target: $(readlink link.md)"
 fi
 
 pass "Restore (project A)"

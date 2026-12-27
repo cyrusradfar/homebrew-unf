@@ -944,6 +944,66 @@ fn restore_help_shows_yes_flag() {
 }
 
 #[test]
+fn restore_recovers_executable_mode_and_symlink() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new().expect("Failed to create project dir");
+    let unf_home = TempDir::new().expect("Failed to create UNF_HOME");
+    let _guard = IsolatedDaemonGuard::new(unf_home.path());
+
+    isolated_cmd(unf_home.path())
+        .current_dir(temp.path())
+        .arg("watch")
+        .assert()
+        .success();
+    thread::sleep(Duration::from_millis(500));
+
+    let script = temp.path().join("run.sh");
+    fs::write(&script, "#!/bin/sh\necho restored\n").expect("write script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod script");
+    fs::write(temp.path().join("README.md"), "# demo\n").expect("write README");
+    let link = temp.path().join("link.md");
+    std::os::unix::fs::symlink("README.md", &link).expect("create symlink");
+
+    thread::sleep(Duration::from_secs(4));
+    let target_time = chrono::Utc::now().to_rfc3339();
+
+    fs::remove_file(&script).expect("delete script");
+    fs::remove_file(&link).expect("delete symlink");
+    thread::sleep(Duration::from_secs(4));
+
+    let outside = TempDir::new().expect("Failed to create unrelated cwd");
+    isolated_cmd(unf_home.path())
+        .current_dir(outside.path())
+        .arg("--project")
+        .arg(temp.path())
+        .arg("restore")
+        .arg("--at")
+        .arg(&target_time)
+        .arg("-y")
+        .assert()
+        .success();
+
+    assert_eq!(
+        fs::read_to_string(&script).expect("read script"),
+        "#!/bin/sh\necho restored\n"
+    );
+    let mode = fs::metadata(&script)
+        .expect("script metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o755, "executable bit must be restored");
+
+    let meta = fs::symlink_metadata(&link).expect("symlink metadata");
+    assert!(meta.file_type().is_symlink(), "link.md must be a symlink");
+    assert_eq!(
+        fs::read_link(&link).expect("read link"),
+        std::path::PathBuf::from("README.md")
+    );
+}
+
+#[test]
 fn cat_not_initialized() {
     let temp = TempDir::new().expect("Failed to create temp dir");
     let unf_home = TempDir::new().expect("Failed to create UNF_HOME");
@@ -3557,6 +3617,16 @@ fn json_log_density_machine_timestamps_are_rfc3339() {
 
 /// The advisory is the whole point of the feature, so prove it appears in
 /// both human modes through the real binary. One sparse fixture in a second
+/// Asserts every expected substring appears in a status output.
+fn assert_status_contains(output: &str, expected: &[&str], context: &str) {
+    for needle in expected {
+        assert!(
+            output.contains(needle),
+            "{context} missing {needle:?}: {output}"
+        );
+    }
+}
+
 /// registered project keeps the test off the 500 MiB allocation path.
 #[test]
 fn status_shows_prune_advice_in_modes_one_and_two() {
@@ -3610,30 +3680,16 @@ fn status_shows_prune_advice_in_modes_one_and_two() {
         .expect("run status in mode 2");
     assert!(mode2.status.success(), "status failed: {:?}", mode2);
     let mode2_out = String::from_utf8_lossy(&mode2.stdout);
-    assert!(
-        mode2_out.contains("Prune:"),
-        "mode 2 should suggest a prune: {}",
-        mode2_out
-    );
-    assert!(
-        mode2_out.contains("501.0 MB"),
-        "the total should include the sibling store: {}",
-        mode2_out
-    );
-    assert!(
-        mode2_out.contains("across 1 project"),
-        "only the non-empty store is measured: {}",
-        mode2_out
-    );
-    assert!(
-        mode2_out.contains("--older-than 30d"),
-        "the advice must name the retention cutoff: {}",
-        mode2_out
-    );
-    assert!(
-        mode2_out.contains("delete versions older than 30 days"),
-        "the advice must say what prune keeps: {}",
-        mode2_out
+    assert_status_contains(
+        &mode2_out,
+        &[
+            "Prune:",
+            "501.0 MB",
+            "across 1 project",
+            "--older-than 30d",
+            "delete versions older than 30 days",
+        ],
+        "mode 2",
     );
 
     // Mode 1: stop the daemon, keep the history and the registry entry.
@@ -3650,25 +3706,15 @@ fn status_shows_prune_advice_in_modes_one_and_two() {
         .expect("run status in mode 1");
     assert!(mode1.status.success(), "status failed: {:?}", mode1);
     let mode1_out = String::from_utf8_lossy(&mode1.stdout);
-    assert!(
-        mode1_out.contains("previously watched"),
-        "expected mode 1: {}",
-        mode1_out
-    );
-    assert!(
-        mode1_out.contains("Prune:"),
-        "mode 1 should still suggest a prune: {}",
-        mode1_out
-    );
-    assert!(
-        mode1_out.contains("501.0 MB"),
-        "the total should survive the daemon stop: {}",
-        mode1_out
-    );
-    assert!(
-        mode1_out.contains("--older-than 30d"),
-        "mode 1 carries the same corrected advice: {}",
-        mode1_out
+    assert_status_contains(
+        &mode1_out,
+        &[
+            "previously watched",
+            "Prune:",
+            "501.0 MB",
+            "--older-than 30d",
+        ],
+        "mode 1",
     );
 }
 
