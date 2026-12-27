@@ -21,6 +21,8 @@ mod tests_log {
             line_count: 0,
             lines_added: 0,
             lines_removed: 0,
+            file_kind: crate::types::FileKind::File,
+            file_mode: None,
         };
         let page = vec![snap.clone()];
 
@@ -42,6 +44,8 @@ mod tests_log {
             line_count: 0,
             lines_added: 0,
             lines_removed: 0,
+            file_kind: crate::types::FileKind::File,
+            file_mode: None,
         };
         let snap2 = Snapshot {
             id: crate::types::SnapshotId(2),
@@ -53,6 +57,8 @@ mod tests_log {
             line_count: 0,
             lines_added: 0,
             lines_removed: 0,
+            file_kind: crate::types::FileKind::File,
+            file_mode: None,
         };
         let page = vec![snap1, snap2.clone()];
 
@@ -73,6 +79,8 @@ mod tests_log {
             line_count: 10,
             lines_added: 10,
             lines_removed: 0,
+            file_kind: crate::types::FileKind::File,
+            file_mode: None,
         };
 
         let line = super::super::format::format_snapshot_line(&snap, false);
@@ -95,6 +103,8 @@ mod tests_log {
             line_count: 30,
             lines_added: 5,
             lines_removed: 2,
+            file_kind: crate::types::FileKind::File,
+            file_mode: None,
         };
 
         let line = super::super::format::format_snapshot_line(&snap, false);
@@ -116,6 +126,8 @@ mod tests_log {
             line_count: 20,
             lines_added: 0,
             lines_removed: 20,
+            file_kind: crate::types::FileKind::File,
+            file_mode: None,
         };
 
         let line = super::super::format::format_snapshot_line(&snap, false);
@@ -155,6 +167,8 @@ mod tests_log {
             line_count: 50,
             lines_added: 0,
             lines_removed: 0,
+            file_kind: crate::types::FileKind::File,
+            file_mode: None,
         };
 
         let line = super::super::format::format_snapshot_line(&snap, false);
@@ -189,6 +203,8 @@ mod tests_log {
             line_count: 0,
             lines_added: 0,
             lines_removed: 0,
+            file_kind: crate::types::FileKind::File,
+            file_mode: None,
         };
 
         let groups = super::super::filters::group_by_file(vec![snap.clone()]);
@@ -211,6 +227,8 @@ mod tests_log {
             line_count: 0,
             lines_added: 0,
             lines_removed: 0,
+            file_kind: crate::types::FileKind::File,
+            file_mode: None,
         };
         let snap2 = Snapshot {
             id: crate::types::SnapshotId(2),
@@ -222,6 +240,8 @@ mod tests_log {
             line_count: 0,
             lines_added: 0,
             lines_removed: 0,
+            file_kind: crate::types::FileKind::File,
+            file_mode: None,
         };
         let snap3 = Snapshot {
             id: crate::types::SnapshotId(3),
@@ -233,6 +253,8 @@ mod tests_log {
             line_count: 0,
             lines_added: 0,
             lines_removed: 0,
+            file_kind: crate::types::FileKind::File,
+            file_mode: None,
         };
 
         // Input in non-chronological order
@@ -263,6 +285,8 @@ mod tests_log {
             line_count: 0,
             lines_added: 0,
             lines_removed: 0,
+            file_kind: crate::types::FileKind::File,
+            file_mode: None,
         };
         let snap_file_b = Snapshot {
             id: crate::types::SnapshotId(2),
@@ -274,6 +298,8 @@ mod tests_log {
             line_count: 0,
             lines_added: 0,
             lines_removed: 0,
+            file_kind: crate::types::FileKind::File,
+            file_mode: None,
         };
         let snap_file_c = Snapshot {
             id: crate::types::SnapshotId(3),
@@ -285,6 +311,8 @@ mod tests_log {
             line_count: 0,
             lines_added: 0,
             lines_removed: 0,
+            file_kind: crate::types::FileKind::File,
+            file_mode: None,
         };
 
         let groups = super::super::filters::group_by_file(vec![
@@ -320,6 +348,8 @@ mod tests_log {
             line_count: 0,
             lines_added: 0,
             lines_removed: 0,
+            file_kind: crate::types::FileKind::File,
+            file_mode: None,
         };
         let snap2 = Snapshot {
             id: crate::types::SnapshotId(2),
@@ -331,6 +361,8 @@ mod tests_log {
             line_count: 0,
             lines_added: 0,
             lines_removed: 0,
+            file_kind: crate::types::FileKind::File,
+            file_mode: None,
         };
         let snap3 = Snapshot {
             id: crate::types::SnapshotId(3),
@@ -342,6 +374,8 @@ mod tests_log {
             line_count: 0,
             lines_added: 0,
             lines_removed: 0,
+            file_kind: crate::types::FileKind::File,
+            file_mode: None,
         };
         let snap4 = Snapshot {
             id: crate::types::SnapshotId(4),
@@ -353,6 +387,8 @@ mod tests_log {
             line_count: 0,
             lines_added: 0,
             lines_removed: 0,
+            file_kind: crate::types::FileKind::File,
+            file_mode: None,
         };
 
         let groups = super::super::filters::group_by_file(vec![

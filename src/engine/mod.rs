@@ -16,10 +16,9 @@ use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 
 use crate::error::{CasError, UnfError};
-use crate::types::{ContentHash, EventType, Snapshot};
+use crate::types::{ContentHash, EventType, FileKind, Snapshot};
 
-/// Snapshot metadata: (content_hash, size_bytes, line_count, lines_added, lines_removed)
-type SnapshotData = (ContentHash, u64, u64, u64, u64);
+use capture::SnapshotData;
 
 /// Statistics from a prune operation.
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -32,6 +31,7 @@ pub struct PruneStats {
     pub bytes_freed: u64,
 }
 
+mod capture;
 pub mod cas;
 pub mod db;
 pub mod facts;
@@ -183,84 +183,47 @@ impl Engine {
         let timestamp = Utc::now();
 
         let snapshot_data = match event_type {
-            EventType::Create | EventType::Modify => {
-                self.snapshot_create_or_modify(file_path, timestamp)?
-            }
+            EventType::Create | EventType::Modify => capture::prepare_create_or_modify(
+                &self.conn,
+                &self.project_root,
+                &self.objects_path,
+                file_path,
+                timestamp,
+            )?,
             EventType::Delete => self.snapshot_delete(file_path, timestamp)?,
         };
 
-        // Return None if snapshot_data is None (binary file or no actual change)
-        let (content_hash, size_bytes, line_count, lines_added, lines_removed) = match snapshot_data
-        {
-            Some(data) => data,
-            None => return Ok(None),
+        let Some(data) = snapshot_data else {
+            return Ok(None);
         };
 
-        // Insert snapshot record in database
-        let id = db::insert_snapshot(
+        let id = db::insert_snapshot_with_meta(
             &self.conn,
             file_path,
-            &content_hash,
-            size_bytes,
+            &data.content_hash,
+            data.size_bytes,
             timestamp,
             &event_type,
-            line_count,
-            lines_added,
-            lines_removed,
+            data.line_count,
+            data.lines_added,
+            data.lines_removed,
+            &data.file_kind,
+            data.file_mode,
         )?;
 
         Ok(Some(Snapshot {
             id,
             file_path: file_path.to_string(),
-            content_hash,
-            size_bytes,
+            content_hash: data.content_hash,
+            size_bytes: data.size_bytes,
             timestamp,
             event_type,
-            line_count,
-            lines_added,
-            lines_removed,
+            line_count: data.line_count,
+            lines_added: data.lines_added,
+            lines_removed: data.lines_removed,
+            file_kind: data.file_kind,
+            file_mode: data.file_mode,
         }))
-    }
-
-    /// Handles snapshot creation for Create/Modify events.
-    ///
-    /// Reads file content, validates against binary detection, hashes and stores in CAS,
-    /// and computes diff statistics against previous version.
-    ///
-    /// Returns `Ok(None)` if content is binary (defense-in-depth check) or
-    /// if hash matches previous snapshot (no actual change).
-    fn snapshot_create_or_modify(
-        &self,
-        file_path: &str,
-        timestamp: DateTime<Utc>,
-    ) -> Result<Option<SnapshotData>, UnfError> {
-        // Read file content from disk
-        let full_path = self.project_root.join(file_path);
-        let content = fs::read(&full_path).map_err(CasError::Io)?;
-
-        // Defense-in-depth: skip binary content even if extension wasn't caught
-        if crate::watcher::filter::is_likely_binary(&content) {
-            return Ok(None);
-        }
-
-        let size = content.len() as u64;
-
-        // Hash and store in CAS
-        let hash = cas::hash_content(&content);
-        cas::store_object(&self.objects_path, &hash, &content)?;
-
-        // Compute line count for this snapshot
-        let line_count = cas::count_lines(&content);
-
-        // Look up the previous snapshot to compute diff stats.
-        // Returns None if content hash is identical (dedup — no actual change).
-        let (lines_added, lines_removed) =
-            match self.compute_diff_stats(file_path, timestamp, &hash, &content, line_count)? {
-                Some(stats) => stats,
-                None => return Ok(None), // Hash matched previous — skip
-            };
-
-        Ok(Some((hash, size, line_count, lines_added, lines_removed)))
     }
 
     /// Handles snapshot creation for Delete events.
@@ -271,62 +234,20 @@ impl Engine {
         file_path: &str,
         timestamp: DateTime<Utc>,
     ) -> Result<Option<SnapshotData>, UnfError> {
-        // For delete events, get the previous snapshot to find how many lines were removed
         let lines_removed = match self.get_latest_snapshot_for_file(file_path, timestamp) {
             Ok(Some(prev)) => prev.line_count,
             _ => 0,
         };
 
-        // Use empty hash sentinel for deleted files
-        Ok(Some((
-            ContentHash(EMPTY_HASH.to_string()),
-            0,
-            0,
-            0,
+        Ok(Some(SnapshotData {
+            content_hash: ContentHash(EMPTY_HASH.to_string()),
+            size_bytes: 0,
+            line_count: 0,
+            lines_added: 0,
             lines_removed,
-        )))
-    }
-
-    /// Computes diff statistics between previous and current file content.
-    ///
-    /// Returns `Ok(None)` if content hash matches previous snapshot (dedup).
-    /// Returns `Ok(Some((added, removed)))` otherwise.
-    fn compute_diff_stats(
-        &self,
-        file_path: &str,
-        timestamp: DateTime<Utc>,
-        hash: &ContentHash,
-        content: &[u8],
-        line_count: u64,
-    ) -> Result<Option<(u64, u64)>, UnfError> {
-        match self.get_latest_snapshot_for_file(file_path, timestamp) {
-            Ok(Some(prev)) => {
-                // Content hash identical to previous — no actual change
-                if prev.content_hash == *hash {
-                    return Ok(None);
-                }
-
-                // Load previous content and compute diff
-                match self.load_content(&prev.content_hash) {
-                    Ok(old_content) => {
-                        let stats = crate::diff::compute_diff_stats(&old_content, content);
-                        Ok(Some((stats.lines_added as u64, stats.lines_removed as u64)))
-                    }
-                    Err(_) => {
-                        // If we can't load previous content, fall back to zeros
-                        Ok(Some((0, 0)))
-                    }
-                }
-            }
-            Ok(None) => {
-                // First snapshot for this file: all lines are "added"
-                Ok(Some((line_count, 0)))
-            }
-            Err(_) => {
-                // If lookup fails, fall back to zeros
-                Ok(Some((0, 0)))
-            }
-        }
+            file_kind: FileKind::File,
+            file_mode: None,
+        }))
     }
 
     /// Retrieves all snapshots for a specific file.

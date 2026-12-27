@@ -7,7 +7,7 @@ use rusqlite::Connection;
 ///
 /// Increment this when making schema changes, and add migration logic
 /// to `init_schema()`.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// Every table and index this binary needs, created idempotently.
 ///
@@ -27,7 +27,9 @@ CREATE TABLE IF NOT EXISTS snapshots (
     event_type  TEXT    NOT NULL,
     line_count  INTEGER NOT NULL DEFAULT 0,
     lines_added INTEGER NOT NULL DEFAULT 0,
-    lines_removed INTEGER NOT NULL DEFAULT 0
+    lines_removed INTEGER NOT NULL DEFAULT 0,
+    file_kind   TEXT    NOT NULL DEFAULT 'file',
+    file_mode   INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_snapshots_file_time
@@ -47,6 +49,12 @@ const V1_TO_V2_ALTERS: &str = r#"
 ALTER TABLE snapshots ADD COLUMN line_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE snapshots ADD COLUMN lines_added INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE snapshots ADD COLUMN lines_removed INTEGER NOT NULL DEFAULT 0;
+"#;
+
+/// The v3 → v4 step: file kind and permission bits.
+const V3_TO_V4_ALTERS: &str = r#"
+ALTER TABLE snapshots ADD COLUMN file_kind TEXT NOT NULL DEFAULT 'file';
+ALTER TABLE snapshots ADD COLUMN file_mode INTEGER;
 "#;
 
 /// Initializes the database schema if it does not exist.
@@ -80,11 +88,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), DbError> {
     let current_version: i64 =
         conn.query_row("SELECT version FROM schema_version", [], |row| row.get(0))?;
 
-    // Only a v1 database needs the ALTERs. They are not idempotent, so the
-    // guard must stay equality-based.
-    if current_version == 1 && SCHEMA_VERSION > 1 {
-        conn.execute_batch(V1_TO_V2_ALTERS)?;
-    }
+    apply_migrations(conn, current_version)?;
 
     // Advance every older database in one step. `WHERE version < ?1` keeps the
     // update monotonic: a future database is never downgraded by this binary.
@@ -93,5 +97,18 @@ pub fn init_schema(conn: &Connection) -> Result<(), DbError> {
         [SCHEMA_VERSION],
     )?;
 
+    Ok(())
+}
+
+/// Runs the ALTER steps for every schema older than the current version.
+fn apply_migrations(conn: &Connection, current_version: i64) -> Result<(), DbError> {
+    // Only a v1 database needs the line-statistics ALTERs. They are not
+    // idempotent, so the guard stays equality-based.
+    if current_version == 1 && SCHEMA_VERSION > 1 {
+        conn.execute_batch(V1_TO_V2_ALTERS)?;
+    }
+    if current_version < 4 {
+        conn.execute_batch(V3_TO_V4_ALTERS)?;
+    }
     Ok(())
 }

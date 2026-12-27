@@ -993,6 +993,8 @@ mod tests {
                 line_count: 0,
                 lines_added: 0,
                 lines_removed: 0,
+                file_kind: crate::types::FileKind::File,
+                file_mode: None,
             },
         );
 
@@ -1017,6 +1019,8 @@ mod tests {
                 line_count: 0,
                 lines_added: 0,
                 lines_removed: 0,
+                file_kind: crate::types::FileKind::File,
+                file_mode: None,
             },
         );
         let mut to_state = HashMap::new();
@@ -1032,6 +1036,8 @@ mod tests {
                 line_count: 0,
                 lines_added: 0,
                 lines_removed: 0,
+                file_kind: crate::types::FileKind::File,
+                file_mode: None,
             },
         );
 
@@ -1056,6 +1062,8 @@ mod tests {
                 line_count: 0,
                 lines_added: 0,
                 lines_removed: 0,
+                file_kind: crate::types::FileKind::File,
+                file_mode: None,
             },
         );
         let mut to_state = HashMap::new();
@@ -1071,6 +1079,8 @@ mod tests {
                 line_count: 0,
                 lines_added: 0,
                 lines_removed: 0,
+                file_kind: crate::types::FileKind::File,
+                file_mode: None,
             },
         );
 
@@ -1095,6 +1105,8 @@ mod tests {
                 line_count: 0,
                 lines_added: 0,
                 lines_removed: 0,
+                file_kind: crate::types::FileKind::File,
+                file_mode: None,
             },
         );
         let mut to_state = HashMap::new();
@@ -1110,6 +1122,8 @@ mod tests {
                 line_count: 0,
                 lines_added: 0,
                 lines_removed: 0,
+                file_kind: crate::types::FileKind::File,
+                file_mode: None,
             },
         );
 

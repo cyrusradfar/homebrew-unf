@@ -1,8 +1,8 @@
 //! Write and mutation functions for the database.
 
-use super::helpers::event_type_to_str;
+use super::helpers::{event_type_to_str, file_kind_to_str};
 use crate::error::DbError;
-use crate::types::{ContentHash, EventType, SnapshotId};
+use crate::types::{ContentHash, EventType, FileKind, SnapshotId};
 use chrono::DateTime;
 use rusqlite::{params, Connection};
 
@@ -36,11 +36,45 @@ pub fn insert_snapshot(
     lines_added: u64,
     lines_removed: u64,
 ) -> Result<SnapshotId, DbError> {
+    insert_snapshot_with_meta(
+        conn,
+        file_path,
+        content_hash,
+        size_bytes,
+        timestamp,
+        event_type,
+        line_count,
+        lines_added,
+        lines_removed,
+        &FileKind::File,
+        None,
+    )
+}
+
+/// Inserts a snapshot with file kind and permission metadata.
+///
+/// Kept separate from [`insert_snapshot`] so existing callers keep the
+/// default regular-file shape while the engine records symlinks and modes.
+#[allow(clippy::too_many_arguments)]
+pub fn insert_snapshot_with_meta(
+    conn: &Connection,
+    file_path: &str,
+    content_hash: &ContentHash,
+    size_bytes: u64,
+    timestamp: DateTime<chrono::Utc>,
+    event_type: &EventType,
+    line_count: u64,
+    lines_added: u64,
+    lines_removed: u64,
+    file_kind: &FileKind,
+    file_mode: Option<u32>,
+) -> Result<SnapshotId, DbError> {
     let timestamp_str = timestamp.to_rfc3339();
     let event_type_str = event_type_to_str(event_type);
+    let file_kind_str = file_kind_to_str(file_kind);
 
     conn.execute(
-        "INSERT INTO snapshots (file_path, content_hash, size_bytes, timestamp, event_type, line_count, lines_added, lines_removed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO snapshots (file_path, content_hash, size_bytes, timestamp, event_type, line_count, lines_added, lines_removed, file_kind, file_mode) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             file_path,
             content_hash.0,
@@ -49,7 +83,9 @@ pub fn insert_snapshot(
             event_type_str,
             line_count as i64,
             lines_added as i64,
-            lines_removed as i64
+            lines_removed as i64,
+            file_kind_str,
+            file_mode.map(|mode| mode as i64)
         ],
     )?;
 

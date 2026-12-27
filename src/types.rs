@@ -93,6 +93,15 @@ impl fmt::Display for EventType {
     }
 }
 
+/// The filesystem object type captured by a snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    /// A regular file whose content is stored in the CAS.
+    File,
+    /// A symbolic link whose target path bytes are stored in the CAS.
+    Symlink,
+}
+
 /// A single point-in-time record of a file's state.
 ///
 /// Snapshots are the fundamental unit of the flight recorder. Each one
@@ -103,7 +112,7 @@ impl fmt::Display for EventType {
 pub struct Snapshot {
     /// Unique identifier (SQLite rowid).
     pub id: SnapshotId,
-    /// Absolute path to the file at the time of capture.
+    /// Relative path to the file at the time of capture.
     pub file_path: String,
     /// BLAKE3 hash of the file content (used for CAS lookup).
     pub content_hash: ContentHash,
@@ -119,6 +128,10 @@ pub struct Snapshot {
     pub lines_added: u64,
     /// Number of lines removed since the previous version.
     pub lines_removed: u64,
+    /// Whether this snapshot is a regular file or a symlink.
+    pub file_kind: FileKind,
+    /// Unix permission bits for regular files; `None` when unknown.
+    pub file_mode: Option<u32>,
 }
 
 #[cfg(test)]
@@ -187,6 +200,8 @@ mod tests {
             line_count: 0,
             lines_added: 0,
             lines_removed: 0,
+            file_kind: crate::types::FileKind::File,
+            file_mode: None,
         };
         assert_eq!(snap.id, SnapshotId(1));
         assert_eq!(snap.file_path, "/tmp/test.rs");
@@ -207,6 +222,8 @@ mod tests {
             line_count: 0,
             lines_added: 0,
             lines_removed: 0,
+            file_kind: crate::types::FileKind::File,
+            file_mode: None,
         };
         let cloned = snap.clone();
         assert_eq!(snap, cloned);

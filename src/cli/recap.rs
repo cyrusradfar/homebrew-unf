@@ -714,6 +714,8 @@ mod tests {
                 line_count: 10,
                 lines_added: 10,
                 lines_removed: 0,
+                file_kind: crate::types::FileKind::File,
+                file_mode: None,
             },
             Snapshot {
                 id: crate::types::SnapshotId(2),
@@ -725,6 +727,8 @@ mod tests {
                 line_count: 15,
                 lines_added: 5,
                 lines_removed: 2,
+                file_kind: crate::types::FileKind::File,
+                file_mode: None,
             },
             Snapshot {
                 id: crate::types::SnapshotId(3),
@@ -736,6 +740,8 @@ mod tests {
                 line_count: 8,
                 lines_added: 8,
                 lines_removed: 0,
+                file_kind: crate::types::FileKind::File,
+                file_mode: None,
             },
         ];
 
@@ -765,6 +771,8 @@ mod tests {
                 line_count: 10,
                 lines_added: 10,
                 lines_removed: 0,
+                file_kind: crate::types::FileKind::File,
+                file_mode: None,
             },
             Snapshot {
                 id: crate::types::SnapshotId(2),
@@ -776,6 +784,8 @@ mod tests {
                 line_count: 15,
                 lines_added: 5,
                 lines_removed: 2,
+                file_kind: crate::types::FileKind::File,
+                file_mode: None,
             },
         ];
 
@@ -803,6 +813,8 @@ mod tests {
                 line_count: 10,
                 lines_added: 10,
                 lines_removed: 0,
+                file_kind: crate::types::FileKind::File,
+                file_mode: None,
             },
             Snapshot {
                 id: crate::types::SnapshotId(2),
@@ -814,6 +826,8 @@ mod tests {
                 line_count: 8,
                 lines_added: 8,
                 lines_removed: 0,
+                file_kind: crate::types::FileKind::File,
+                file_mode: None,
             },
             Snapshot {
                 id: crate::types::SnapshotId(3),
@@ -825,6 +839,8 @@ mod tests {
                 line_count: 10,
                 lines_added: 2,
                 lines_removed: 1,
+                file_kind: crate::types::FileKind::File,
+                file_mode: None,
             },
             Snapshot {
                 id: crate::types::SnapshotId(4),
@@ -836,6 +852,8 @@ mod tests {
                 line_count: 13,
                 lines_added: 3,
                 lines_removed: 0,
+                file_kind: crate::types::FileKind::File,
+                file_mode: None,
             },
         ];
 

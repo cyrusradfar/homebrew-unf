@@ -251,6 +251,8 @@ mod tests {
             line_count: 10,
             lines_added: 5,
             lines_removed: 2,
+            file_kind: crate::types::FileKind::File,
+            file_mode: None,
         }
     }
 

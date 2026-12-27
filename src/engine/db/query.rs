@@ -8,6 +8,18 @@ use chrono::DateTime;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashSet;
 
+/// Collects query rows into snapshots, converting SQLite errors once.
+fn collect_snapshots<I>(rows: I) -> Result<Vec<Snapshot>, DbError>
+where
+    I: Iterator<Item = rusqlite::Result<Snapshot>>,
+{
+    let mut snapshots = Vec::new();
+    for row_result in rows {
+        snapshots.push(row_result?);
+    }
+    Ok(snapshots)
+}
+
 /// Retrieves all snapshots for a specific file, ordered by timestamp descending.
 ///
 /// # Arguments
@@ -24,7 +36,7 @@ pub fn get_snapshots_for_file(
     file_path: &str,
 ) -> Result<Vec<Snapshot>, DbError> {
     let mut stmt = conn.prepare(
-        "SELECT id, file_path, content_hash, size_bytes, timestamp, event_type, line_count, lines_added, lines_removed
+        "SELECT id, file_path, content_hash, size_bytes, timestamp, event_type, line_count, lines_added, lines_removed, file_kind, file_mode
          FROM snapshots
          WHERE file_path = ?1
          ORDER BY timestamp DESC",
@@ -32,12 +44,7 @@ pub fn get_snapshots_for_file(
 
     let rows = stmt.query_map(params![file_path], row_to_snapshot)?;
 
-    let mut snapshots = Vec::new();
-    for row_result in rows {
-        snapshots.push(row_result?);
-    }
-
-    Ok(snapshots)
+    collect_snapshots(rows)
 }
 
 /// Retrieves all snapshots since a given timestamp, ordered by timestamp descending.
@@ -58,7 +65,7 @@ pub fn get_snapshots_since(
     let since_str = since.to_rfc3339();
 
     let mut stmt = conn.prepare(
-        "SELECT id, file_path, content_hash, size_bytes, timestamp, event_type, line_count, lines_added, lines_removed
+        "SELECT id, file_path, content_hash, size_bytes, timestamp, event_type, line_count, lines_added, lines_removed, file_kind, file_mode
          FROM snapshots
          WHERE timestamp >= ?1
          ORDER BY timestamp DESC",
@@ -66,12 +73,7 @@ pub fn get_snapshots_since(
 
     let rows = stmt.query_map(params![since_str], row_to_snapshot)?;
 
-    let mut snapshots = Vec::new();
-    for row_result in rows {
-        snapshots.push(row_result?);
-    }
-
-    Ok(snapshots)
+    collect_snapshots(rows)
 }
 
 /// Retrieves the latest snapshot for a file at or before a given timestamp.
@@ -94,7 +96,7 @@ pub fn get_latest_snapshot_at(
     let at_time_str = at_time.to_rfc3339();
 
     let mut stmt = conn.prepare(
-        "SELECT id, file_path, content_hash, size_bytes, timestamp, event_type, line_count, lines_added, lines_removed
+        "SELECT id, file_path, content_hash, size_bytes, timestamp, event_type, line_count, lines_added, lines_removed, file_kind, file_mode
          FROM snapshots
          WHERE file_path = ?1 AND timestamp <= ?2
          ORDER BY timestamp DESC
@@ -121,7 +123,7 @@ pub fn get_latest_snapshot_at(
 /// Returns `DbError::Sqlite` if the query fails.
 pub fn get_snapshot_by_id(conn: &Connection, id: SnapshotId) -> Result<Option<Snapshot>, DbError> {
     let mut stmt = conn.prepare(
-        "SELECT id, file_path, content_hash, size_bytes, timestamp, event_type, line_count, lines_added, lines_removed
+        "SELECT id, file_path, content_hash, size_bytes, timestamp, event_type, line_count, lines_added, lines_removed, file_kind, file_mode
          FROM snapshots
          WHERE id = ?1",
     )?;
@@ -395,7 +397,7 @@ pub fn get_previous_snapshot(
     let timestamp_str = before_timestamp.to_rfc3339();
 
     let mut stmt = conn.prepare(
-        "SELECT id, file_path, content_hash, size_bytes, timestamp, event_type, line_count, lines_added, lines_removed
+        "SELECT id, file_path, content_hash, size_bytes, timestamp, event_type, line_count, lines_added, lines_removed, file_kind, file_mode
          FROM snapshots
          WHERE file_path = ?1
            AND (timestamp < ?2 OR (timestamp = ?2 AND id < ?3))
@@ -443,7 +445,7 @@ pub fn get_history_page(
     until: Option<DateTime<chrono::Utc>>,
 ) -> Result<Vec<Snapshot>, DbError> {
     let mut qb = QueryBuilder::new(
-        "SELECT id, file_path, content_hash, size_bytes, timestamp, event_type, line_count, lines_added, lines_removed FROM snapshots",
+        "SELECT id, file_path, content_hash, size_bytes, timestamp, event_type, line_count, lines_added, lines_removed, file_kind, file_mode FROM snapshots",
     );
 
     // Add scope filter
@@ -489,10 +491,5 @@ pub fn get_history_page(
     let mut stmt = conn.prepare(&query)?;
     let rows = stmt.query_map(params.as_slice(), row_to_snapshot)?;
 
-    let mut snapshots = Vec::new();
-    for row_result in rows {
-        snapshots.push(row_result?);
-    }
-
-    Ok(snapshots)
+    collect_snapshots(rows)
 }

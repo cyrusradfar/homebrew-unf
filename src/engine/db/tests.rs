@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod all_tests {
     use super::super::*;
-    use crate::types::{ContentHash, EventType};
+    use crate::types::{ContentHash, EventType, FileKind};
     use chrono::TimeZone;
     use rusqlite::Connection;
 
@@ -25,7 +25,7 @@ mod all_tests {
         let version: i64 = conn
             .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
             .expect("Schema version should be set");
-        assert_eq!(version, 3); // SCHEMA_VERSION = 3
+        assert_eq!(version, 4); // SCHEMA_VERSION = 4
     }
 
     // --- Helper Function Tests ---
@@ -1716,7 +1716,7 @@ mod all_tests {
         .expect("create legacy schema");
         conn.execute(
             "INSERT INTO snapshots (file_path, content_hash, size_bytes, timestamp, event_type)
-             VALUES ('legacy.txt', 'abc', 3, '2026-01-01T00:00:00+00:00', 'Create')",
+             VALUES ('legacy.txt', 'abc', 3, '2026-01-01T00:00:00+00:00', 'create')",
             [],
         )
         .expect("insert legacy snapshot");
@@ -1775,7 +1775,7 @@ mod all_tests {
     }
 
     #[test]
-    fn v2_database_gains_meta_keeps_snapshots_and_reports_v3() {
+    fn v2_database_gains_meta_and_file_columns_and_reports_v4() {
         let temp = TempDir::new().expect("create temp dir");
         let path = temp.path().join("db.sqlite3");
         write_legacy_database(&path, 2);
@@ -1783,7 +1783,7 @@ mod all_tests {
         let conn = Connection::open(&path).expect("open v2 database");
         schema::init_schema(&conn).expect("v2 database must migrate without re-running ALTERs");
 
-        assert_eq!(schema_version(&conn), 3);
+        assert_eq!(schema_version(&conn), 4);
         assert!(has_table(&conn, "meta"));
         assert_eq!(
             query::get_snapshot_count(&conn).expect("count"),
@@ -1793,7 +1793,23 @@ mod all_tests {
     }
 
     #[test]
-    fn v1_database_gains_line_columns_and_ends_at_v3() {
+    fn v3_database_gains_file_columns_and_preserves_defaults() {
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("db.sqlite3");
+        write_legacy_database(&path, 3);
+
+        let conn = Connection::open(&path).expect("open v3 database");
+        schema::init_schema(&conn).expect("v3 database must migrate");
+
+        assert_eq!(schema_version(&conn), 4);
+        let snapshots = query::get_snapshots_for_file(&conn, "legacy.txt").expect("read legacy");
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].file_kind, FileKind::File);
+        assert_eq!(snapshots[0].file_mode, None);
+    }
+
+    #[test]
+    fn v1_database_gains_line_columns_and_ends_at_v4() {
         let temp = TempDir::new().expect("create temp dir");
         let path = temp.path().join("db.sqlite3");
         write_legacy_database(&path, 1);
@@ -1801,7 +1817,7 @@ mod all_tests {
         let conn = Connection::open(&path).expect("open v1 database");
         schema::init_schema(&conn).expect("v1 database must migrate");
 
-        assert_eq!(schema_version(&conn), 3);
+        assert_eq!(schema_version(&conn), 4);
 
         // The columns exist, so an insert that names them succeeds.
         write::insert_snapshot(
@@ -1825,14 +1841,14 @@ mod all_tests {
         conn.execute_batch(V2_SNAPSHOTS).expect("create snapshots");
         conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL);")
             .expect("create version table");
-        conn.execute("INSERT INTO schema_version (version) VALUES (4)", [])
+        conn.execute("INSERT INTO schema_version (version) VALUES (5)", [])
             .expect("write future version");
 
         schema::init_schema(&conn).expect("future database must open");
 
         assert_eq!(
             schema_version(&conn),
-            4,
+            5,
             "an older binary must never downgrade a newer database"
         );
     }

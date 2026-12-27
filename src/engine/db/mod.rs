@@ -33,7 +33,7 @@ pub use query::{
     get_snapshots_for_file, get_snapshots_since, get_tracked_file_count,
 };
 pub use types::{HistoryCursor, HistoryScope, QueryBuilder};
-pub use write::{delete_snapshots_before, insert_snapshot};
+pub use write::{delete_snapshots_before, insert_snapshot, insert_snapshot_with_meta};
 
 /// Opens or creates a SQLite database at the given path.
 ///
