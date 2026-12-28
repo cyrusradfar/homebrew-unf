@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+## [0.23.0] - 2026-12-28
 ### ⚠ Backward-compatibility warning
 - **After 0.23.0 upgrades a store to schema v5 with compressed objects, do not downgrade to 0.22.0 or earlier.** Older CLIs do not know the `objects/zst/` layout and cannot read compressed snapshots: `unf cat`, `unf diff`, and `unf restore` return missing-object errors for them. They also cannot delete compressed objects. If you downgrade, upgrade again (for example, `brew upgrade unf`) to restore access. Legacy raw objects stay readable in both versions. This release also refuses to open a store with a schema newer than v5 (`StoreTooNew`) and tells you to upgrade.
 
