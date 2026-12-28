@@ -12,6 +12,33 @@ set -euo pipefail
 pass() { echo "[PASS] $1"; }
 fail() { echo "[FAIL] $1"; echo "  $2"; exit 1; }
 
+# Poll `unf status --json` until the current project has at least N snapshots.
+wait_for_snapshots() {
+  local expected="$1" label="$2" count=0
+  for _ in $(seq 1 60); do
+    count=$(unf status --json 2>/dev/null | jq -r '.snapshots // 0' 2>/dev/null || true)
+    count=${count:-0}
+    if [[ "$count" =~ ^[0-9]+$ ]] && [[ "$count" -ge "$expected" ]]; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  fail "$label" "Timed out waiting for at least $expected snapshots (last: $count)"
+}
+
+# Poll `unf log <file> --json` until the newest entry's event matches.
+wait_for_latest_event() {
+  local file="$1" expected="$2" label="$3" event=""
+  for _ in $(seq 1 40); do
+    event=$(unf log "$file" --json 2>/dev/null | jq -r '.entries[0].event // empty' 2>/dev/null || true)
+    if [[ "$event" == "$expected" ]]; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  fail "$label" "Timed out waiting for $file latest event '$expected' (last: '$event')"
+}
+
 FROM_SOURCE="${FROM_SOURCE:-false}"
 
 cleanup() {
@@ -112,8 +139,16 @@ echo "=== Test 2: Watch project A ==="
 mkdir -p "$TEST_ROOT/project-a"
 cd "$TEST_ROOT/project-a" || fail "Watch A" "Cannot cd to project-a"
 
+# Pre-existing files present before the first watch: the baseline scan must
+# capture them without any edit so later deletes can be restored.
+echo "pre-existing content" > pre-existing.txt
+printf '#!/bin/sh\necho pre-existing\n' > pre-existing.sh
+chmod +x pre-existing.sh
+ln -s pre-existing.txt pre-existing-link.md
+ln -s missing-target pre-existing-broken.md
+
 unf watch || fail "Watch A" "unf watch failed"
-sleep 2
+wait_for_snapshots 4 "Watch A"
 
 STATUS=$(unf status) || fail "Watch A" "unf status failed"
 if ! echo "$STATUS" | grep -q "Watching"; then
@@ -121,6 +156,80 @@ if ! echo "$STATUS" | grep -q "Watching"; then
 fi
 
 pass "Watch project A"
+echo ""
+
+# ============================================================================
+# Test 2b: Baseline scan restores pre-existing files (project A)
+# ============================================================================
+
+echo "=== Test 2b: Baseline scan restores pre-existing files (project A) ==="
+cd "$TEST_ROOT/project-a" || fail "Baseline A" "Cannot cd to project-a"
+
+PREEXISTING_LOG=$(unf log pre-existing.txt --json) || fail "Baseline A" "unf log failed"
+PREEXISTING_HASH=$(echo "$PREEXISTING_LOG" | jq -r '.entries[0].hash')
+PREEXISTING_ID=$(echo "$PREEXISTING_LOG" | jq -r '.entries[0].id')
+PREEXISTING_BYTES=$(wc -c < pre-existing.txt | tr -d ' ')
+LOG_BYTES=$(echo "$PREEXISTING_LOG" | jq -r '.entries[0].bytes')
+if [[ "$LOG_BYTES" != "$PREEXISTING_BYTES" ]]; then
+  fail "Baseline A" "log bytes should be original size $PREEXISTING_BYTES, got $LOG_BYTES"
+fi
+
+BASELINE_AT=$(unf log --json | jq -r '[.entries[].timestamp] | max')
+if [[ -z "$BASELINE_AT" || "$BASELINE_AT" == "null" ]]; then
+  fail "Baseline A" "could not resolve baseline snapshot timestamp"
+fi
+
+# New objects must live under objects/zst; the legacy raw path must be absent.
+PREFIX=${PREEXISTING_HASH:0:2}
+SUFFIX=${PREEXISTING_HASH:2}
+ZST_MATCH=$(find "$HOME/.unfudged" -path "*/objects/zst/$PREFIX/$SUFFIX" -type f 2>/dev/null || true)
+LEGACY_MATCH=$(find "$HOME/.unfudged" -path "*/objects/$PREFIX/$SUFFIX" -type f 2>/dev/null || true)
+if [[ -z "$ZST_MATCH" ]]; then
+  fail "Baseline A" "baseline object not found under objects/zst/$PREFIX/$SUFFIX"
+fi
+if [[ -n "$LEGACY_MATCH" ]]; then
+  fail "Baseline A" "new baseline object unexpectedly written to legacy raw path"
+fi
+
+CAT_BASELINE=$(unf cat pre-existing.txt --at "$BASELINE_AT") || fail "Baseline A" "unf cat failed"
+if [[ "$CAT_BASELINE" != "pre-existing content" ]]; then
+  fail "Baseline A" "cat returned wrong baseline content: $CAT_BASELINE"
+fi
+DIFF_BASELINE=$(unf diff --snapshot "$PREEXISTING_ID") || fail "Baseline A" "unf diff failed"
+if ! echo "$DIFF_BASELINE" | grep -q "pre-existing content"; then
+  fail "Baseline A" "diff did not read compressed baseline content:\n$DIFF_BASELINE"
+fi
+
+# Delete without edits, then restore to the baseline snapshot time.
+rm pre-existing.txt pre-existing.sh pre-existing-link.md pre-existing-broken.md
+for f in pre-existing.txt pre-existing.sh pre-existing-link.md pre-existing-broken.md; do
+  wait_for_latest_event "$f" "deleted" "Baseline delete $f"
+done
+echo "keep me" > post-baseline.txt
+
+unf restore --at "$BASELINE_AT" -y || fail "Baseline A" "unf restore failed"
+
+RESTORED_CONTENT=$(cat pre-existing.txt) || fail "Baseline A" "pre-existing.txt was not restored"
+if [[ "$RESTORED_CONTENT" != "pre-existing content" ]]; then
+  fail "Baseline A" "pre-existing.txt wrong content: $RESTORED_CONTENT"
+fi
+if [[ ! -x pre-existing.sh ]]; then
+  fail "Baseline A" "pre-existing.sh lost its executable mode"
+fi
+if [[ "$(cat pre-existing.sh)" != *"echo pre-existing"* ]]; then
+  fail "Baseline A" "pre-existing.sh wrong content: $(cat pre-existing.sh)"
+fi
+if [[ ! -L pre-existing-link.md || "$(readlink pre-existing-link.md)" != "pre-existing.txt" ]]; then
+  fail "Baseline A" "pre-existing symlink was not restored with its target"
+fi
+if [[ ! -L pre-existing-broken.md || "$(readlink pre-existing-broken.md)" != "missing-target" ]]; then
+  fail "Baseline A" "broken symlink was not restored with its target"
+fi
+if [[ ! -f post-baseline.txt ]]; then
+  fail "Baseline A" "restore removed unrelated post-baseline file"
+fi
+
+pass "Baseline scan restores pre-existing files"
 echo ""
 
 # ============================================================================

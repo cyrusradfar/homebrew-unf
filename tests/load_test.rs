@@ -366,13 +366,17 @@ fn load_multi_worktree_concurrent_bursts() {
         s.spawn(|| burst_write(&wt3_c, 20, "wt3"));
     });
 
-    // Each worktree should independently capture >= 20 snapshots
+    // Each worktree should independently capture its 20 burst files plus the
+    // committed README.md recorded by the baseline scan.
     let uh = unf_home.path();
     for (name, wt) in [("wt1", &wt1), ("wt2", &wt2), ("wt3", &wt3)] {
         let wt_ref: &Path = wt;
-        let ok = poll_until(30_000, 500, || get_snapshot_count(uh, wt_ref) >= 10);
+        let ok = poll_until(30_000, 500, || get_snapshot_count(uh, wt_ref) >= 21);
         let snaps = get_snapshot_count(uh, wt_ref);
-        assert!(ok, "{name}: Expected >= 10 snapshots, got {snaps}");
+        assert!(
+            ok,
+            "{name}: Expected >= 21 snapshots (20 burst + README.md baseline), got {snaps}"
+        );
 
         // Verify correct file prefixes (no cross-contamination). The
         // committed README.md is recorded by the baseline scan, so allow it
@@ -449,6 +453,10 @@ fn load_multi_worktree_independent_capture() {
     assert!(
         !wt2_files.contains("alpha.txt"),
         "wt2 should NOT contain alpha.txt, got: {wt2_files:?}"
+    );
+    assert!(
+        wt1_files.contains("README.md") && wt2_files.contains("README.md"),
+        "baseline scan should record each worktree's committed README.md: wt1={wt1_files:?} wt2={wt2_files:?}"
     );
 }
 
