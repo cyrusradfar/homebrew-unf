@@ -50,15 +50,18 @@ pub use write::{insert_snapshot, insert_snapshot_with_meta};
 /// A connection with WAL mode enabled and schema initialized.
 ///
 /// # Errors
-/// Returns `DbError::Sqlite` if the database cannot be opened or
+/// Returns `DbError::StoreTooNew` when the store schema is newer than this
+/// binary, or `DbError::Sqlite` if the database cannot be opened or
 /// initialized.
 pub fn open_db(db_path: &Path) -> Result<Connection, DbError> {
     let conn = Connection::open(db_path)?;
 
+    // Check compatibility and migrate before touching journal mode, so an
+    // older binary never writes to a newer store.
+    schema::init_schema(&conn)?;
+
     // Enable WAL mode for concurrent reads and writes
     conn.execute_batch("PRAGMA journal_mode=WAL;")?;
-
-    schema::init_schema(&conn)?;
 
     Ok(conn)
 }

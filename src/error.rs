@@ -18,7 +18,17 @@ pub enum UnfError {
 
     /// Error from the SQLite metadata layer.
     #[error(transparent)]
-    Db(#[from] DbError),
+    Db(DbError),
+
+    /// The on-disk store was created by a newer CLI than this binary.
+    #[error(
+        "Store schema v{store_version} is newer than this CLI supports (v{binary_version}). \
+         Upgrade the CLI with `brew upgrade unf`."
+    )]
+    StoreTooNew {
+        store_version: i64,
+        binary_version: i64,
+    },
 
     /// Error from the filesystem watcher.
     #[error(transparent)]
@@ -82,6 +92,31 @@ pub enum DbError {
     /// A schema migration failed.
     #[error("Migration error: {0}")]
     Migration(String),
+
+    /// The store schema is newer than this binary supports.
+    #[error(
+        "Store schema v{store_version} is newer than this CLI supports (v{binary_version}). \
+         Upgrade the CLI with `brew upgrade unf`."
+    )]
+    StoreTooNew {
+        store_version: i64,
+        binary_version: i64,
+    },
+}
+
+impl From<DbError> for UnfError {
+    fn from(err: DbError) -> Self {
+        match err {
+            DbError::StoreTooNew {
+                store_version,
+                binary_version,
+            } => UnfError::StoreTooNew {
+                store_version,
+                binary_version,
+            },
+            other => UnfError::Db(other),
+        }
+    }
 }
 
 /// Errors from the filesystem watcher subsystem.
@@ -184,6 +219,37 @@ mod tests {
     fn db_migration_error_message() {
         let err = DbError::Migration("v2 schema failed".to_string());
         assert_eq!(err.to_string(), "Migration error: v2 schema failed");
+    }
+
+    #[test]
+    fn store_too_new_message_names_both_versions_and_upgrade() {
+        let err = UnfError::StoreTooNew {
+            store_version: 6,
+            binary_version: 5,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("v6"), "{msg}");
+        assert!(msg.contains("v5"), "{msg}");
+        assert!(msg.contains("brew upgrade unf"), "{msg}");
+        assert_eq!(ExitCode::from(&err) as i32, 1);
+    }
+
+    #[test]
+    fn db_store_too_new_converts_to_unf_error() {
+        let err = UnfError::from(DbError::StoreTooNew {
+            store_version: 6,
+            binary_version: 5,
+        });
+        match err {
+            UnfError::StoreTooNew {
+                store_version,
+                binary_version,
+            } => {
+                assert_eq!(store_version, 6);
+                assert_eq!(binary_version, 5);
+            }
+            other => panic!("expected StoreTooNew, got {other:?}"),
+        }
     }
 
     #[test]

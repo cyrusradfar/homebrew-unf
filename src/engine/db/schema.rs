@@ -1,13 +1,13 @@
 //! Schema initialization and migrations.
 
 use crate::error::DbError;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 /// Current schema version.
 ///
 /// Increment this when making schema changes, and add migration logic
-/// to `init_schema()`.
-const SCHEMA_VERSION: i64 = 4;
+/// to `init_schema()`. v5 marks the compressed CAS object format.
+const SCHEMA_VERSION: i64 = 5;
 
 /// Every table and index this binary needs, created idempotently.
 ///
@@ -67,8 +67,11 @@ ALTER TABLE snapshots ADD COLUMN file_mode INTEGER;
 /// * `conn` - SQLite connection to initialize
 ///
 /// # Errors
-/// Returns `DbError::Sqlite` if schema creation fails.
+/// Returns `DbError::StoreTooNew` before any migration or write when the
+/// store was created by a newer CLI, or `DbError::Sqlite` if schema creation
+/// fails.
 pub fn init_schema(conn: &Connection) -> Result<(), DbError> {
+    check_store_version(conn)?;
     conn.execute_batch(SCHEMA_SQL)?;
 
     // Insert schema version if the table is empty
@@ -100,6 +103,34 @@ pub fn init_schema(conn: &Connection) -> Result<(), DbError> {
     Ok(())
 }
 
+/// Rejects a store whose schema version is newer than this binary.
+///
+/// Runs before `SCHEMA_SQL`, migrations, and the version write so an older
+/// CLI never modifies or downgrades a newer store.
+fn check_store_version(conn: &Connection) -> Result<(), DbError> {
+    let has_version_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+         WHERE type = 'table' AND name = 'schema_version')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_version_table {
+        return Ok(());
+    }
+    let stored: Option<i64> = conn
+        .query_row("SELECT version FROM schema_version LIMIT 1", [], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    match stored {
+        Some(store_version) if store_version > SCHEMA_VERSION => Err(DbError::StoreTooNew {
+            store_version,
+            binary_version: SCHEMA_VERSION,
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// Runs the ALTER steps for every schema older than the current version.
 fn apply_migrations(conn: &Connection, current_version: i64) -> Result<(), DbError> {
     // Only a v1 database needs the line-statistics ALTERs. They are not
@@ -110,5 +141,6 @@ fn apply_migrations(conn: &Connection, current_version: i64) -> Result<(), DbErr
     if current_version < 4 {
         conn.execute_batch(V3_TO_V4_ALTERS)?;
     }
+    // v4 -> v5 is format-only: no DDL, objects stay in place.
     Ok(())
 }

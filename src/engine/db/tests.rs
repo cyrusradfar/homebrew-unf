@@ -25,7 +25,7 @@ mod all_tests {
         let version: i64 = conn
             .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
             .expect("Schema version should be set");
-        assert_eq!(version, 4); // SCHEMA_VERSION = 4
+        assert_eq!(version, 5); // SCHEMA_VERSION = 5
     }
 
     // --- Helper Function Tests ---
@@ -1864,11 +1864,28 @@ mod all_tests {
         );
     "#;
 
+    /// DDL a v4 binary created: v2 plus file kind and permission bits.
+    const V4_SNAPSHOTS: &str = r#"
+        CREATE TABLE snapshots (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_path     TEXT    NOT NULL,
+            content_hash  TEXT    NOT NULL,
+            size_bytes    INTEGER NOT NULL,
+            timestamp     TEXT    NOT NULL,
+            event_type    TEXT    NOT NULL,
+            line_count    INTEGER NOT NULL DEFAULT 0,
+            lines_added   INTEGER NOT NULL DEFAULT 0,
+            lines_removed INTEGER NOT NULL DEFAULT 0,
+            file_kind     TEXT    NOT NULL DEFAULT 'file',
+            file_mode     INTEGER
+        );
+    "#;
+
     fn snapshot_table_ddl(version: i64) -> &'static str {
-        if version == 1 {
-            V1_SNAPSHOTS
-        } else {
-            V2_SNAPSHOTS
+        match version {
+            1 => V1_SNAPSHOTS,
+            4 => V4_SNAPSHOTS,
+            _ => V2_SNAPSHOTS,
         }
     }
 
@@ -1945,7 +1962,7 @@ mod all_tests {
     }
 
     #[test]
-    fn v2_database_gains_meta_and_file_columns_and_reports_v4() {
+    fn v2_database_gains_meta_and_file_columns_and_reports_v5() {
         let temp = TempDir::new().expect("create temp dir");
         let path = temp.path().join("db.sqlite3");
         write_legacy_database(&path, 2);
@@ -1953,7 +1970,7 @@ mod all_tests {
         let conn = Connection::open(&path).expect("open v2 database");
         schema::init_schema(&conn).expect("v2 database must migrate without re-running ALTERs");
 
-        assert_eq!(schema_version(&conn), 4);
+        assert_eq!(schema_version(&conn), 5);
         assert!(has_table(&conn, "meta"));
         assert_eq!(
             query::get_snapshot_count(&conn).expect("count"),
@@ -1971,7 +1988,7 @@ mod all_tests {
         let conn = Connection::open(&path).expect("open v3 database");
         schema::init_schema(&conn).expect("v3 database must migrate");
 
-        assert_eq!(schema_version(&conn), 4);
+        assert_eq!(schema_version(&conn), 5);
         let snapshots = query::get_snapshots_for_file(&conn, "legacy.txt").expect("read legacy");
         assert_eq!(snapshots.len(), 1);
         assert_eq!(snapshots[0].file_kind, FileKind::File);
@@ -1979,7 +1996,40 @@ mod all_tests {
     }
 
     #[test]
-    fn v1_database_gains_line_columns_and_ends_at_v4() {
+    fn v4_database_migrates_to_v5_and_keeps_existing_fields() {
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("db.sqlite3");
+        write_legacy_database(&path, 4);
+        {
+            let conn = Connection::open(&path).expect("open legacy v4 database");
+            conn.execute(
+                "UPDATE snapshots
+                 SET line_count = 2, lines_added = 2, lines_removed = 1,
+                     file_kind = 'symlink', file_mode = 493
+                 WHERE file_path = 'legacy.txt'",
+                [],
+            )
+            .expect("populate v4 fields");
+        }
+
+        let conn = Connection::open(&path).expect("open v4 database");
+        schema::init_schema(&conn).expect("v4 database must migrate");
+
+        assert_eq!(schema_version(&conn), 5);
+        let snapshots = query::get_snapshots_for_file(&conn, "legacy.txt").expect("read legacy");
+        assert_eq!(snapshots.len(), 1);
+        let snapshot = &snapshots[0];
+        assert_eq!(snapshot.content_hash, ContentHash("abc".to_string()));
+        assert_eq!(snapshot.size_bytes, 3);
+        assert_eq!(snapshot.line_count, 2);
+        assert_eq!(snapshot.lines_added, 2);
+        assert_eq!(snapshot.lines_removed, 1);
+        assert_eq!(snapshot.file_kind, FileKind::Symlink);
+        assert_eq!(snapshot.file_mode, Some(0o755));
+    }
+
+    #[test]
+    fn v1_database_gains_line_columns_and_ends_at_v5() {
         let temp = TempDir::new().expect("create temp dir");
         let path = temp.path().join("db.sqlite3");
         write_legacy_database(&path, 1);
@@ -1987,7 +2037,7 @@ mod all_tests {
         let conn = Connection::open(&path).expect("open v1 database");
         schema::init_schema(&conn).expect("v1 database must migrate");
 
-        assert_eq!(schema_version(&conn), 4);
+        assert_eq!(schema_version(&conn), 5);
 
         // The columns exist, so an insert that names them succeeds.
         write::insert_snapshot(
@@ -2006,21 +2056,58 @@ mod all_tests {
     }
 
     #[test]
-    fn version_update_is_monotonic() {
+    fn future_v6_database_is_refused_and_never_downgraded() {
         let conn = Connection::open(":memory:").expect("open database");
         conn.execute_batch(V2_SNAPSHOTS).expect("create snapshots");
         conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL);")
             .expect("create version table");
-        conn.execute("INSERT INTO schema_version (version) VALUES (5)", [])
+        conn.execute("INSERT INTO schema_version (version) VALUES (6)", [])
             .expect("write future version");
 
-        schema::init_schema(&conn).expect("future database must open");
+        let err = schema::init_schema(&conn).expect_err("future database must be refused");
+        match err {
+            DbError::StoreTooNew {
+                store_version,
+                binary_version,
+            } => {
+                assert_eq!(store_version, 6);
+                assert_eq!(binary_version, 5);
+            }
+            other => panic!("expected StoreTooNew, got {other:?}"),
+        }
 
         assert_eq!(
             schema_version(&conn),
-            5,
+            6,
             "an older binary must never downgrade a newer database"
         );
+        assert!(
+            !has_table(&conn, "meta"),
+            "the guard must run before any schema migration or table creation"
+        );
+    }
+
+    #[test]
+    fn open_db_rejects_future_store_with_store_too_new() {
+        let temp = TempDir::new().expect("create temp dir");
+        let path = temp.path().join("db.sqlite3");
+        write_legacy_database(&path, 6);
+
+        let err = open_db(&path).expect_err("future store must be refused");
+        match err {
+            DbError::StoreTooNew {
+                store_version,
+                binary_version,
+            } => {
+                assert_eq!(store_version, 6);
+                assert_eq!(binary_version, 5);
+            }
+            other => panic!("expected StoreTooNew, got {other:?}"),
+        }
+
+        let conn = Connection::open(&path).expect("reopen future store");
+        assert_eq!(schema_version(&conn), 6);
+        assert!(!has_table(&conn, "meta"));
     }
 
     #[test]
@@ -2099,5 +2186,29 @@ mod all_tests {
             .expect("write corrupt database");
 
         assert!(crate::engine::facts::read_storage_facts(temp.path()).is_err());
+    }
+
+    #[test]
+    fn read_storage_facts_on_future_store_is_read_only_and_does_not_downgrade() {
+        let temp = TempDir::new().expect("create temp dir");
+        let path = crate::storage::db_path(temp.path());
+        write_legacy_database(&path, 4);
+        {
+            let conn = Connection::open(&path).expect("open legacy database");
+            conn.execute("UPDATE schema_version SET version = 6", [])
+                .expect("mark as future schema");
+        }
+
+        let facts = crate::engine::facts::read_storage_facts(temp.path())
+            .expect("read-only facts must tolerate a future schema")
+            .expect("database exists");
+        assert!(facts.oldest_snapshot_at.is_some());
+
+        let conn = Connection::open(&path).expect("reopen future store");
+        assert_eq!(
+            schema_version(&conn),
+            6,
+            "read-only facts must not downgrade or migrate the store"
+        );
     }
 }
