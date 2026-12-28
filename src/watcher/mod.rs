@@ -6,13 +6,11 @@
 //! - OS-specific watcher implementations (future)
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::mpsc::channel;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use std::time::{Duration, Instant};
 
 use notify::{Config, EventKind, RecommendedWatcher, Watcher};
 
@@ -23,8 +21,9 @@ pub mod daemon;
 pub mod debounce;
 pub mod filter;
 mod filter_rules;
-pub mod runner;
+mod runner;
 pub mod scan;
+mod sync;
 
 /// Maps notify event kinds to our domain EventType.
 ///
@@ -99,76 +98,16 @@ pub fn run_daemon() -> Result<(), UnfError> {
 
     // 5. Event loop
     loop {
-        // Check shutdown
         if shutdown.load(Ordering::SeqCst) {
-            flush_all_pending(&mut state);
+            runner::flush_all_pending(&mut state.projects);
             return Ok(());
         }
-
-        // Check reload signal
         if reload.swap(false, Ordering::SeqCst) {
             if let Err(e) = state.sync_with_registry() {
                 eprintln!("Failed to sync registry: {}", e);
             }
         }
-
-        // Receive events with 500ms timeout
-        match state.rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(Ok(event)) => {
-                let project_roots: Vec<PathBuf> = state.projects.keys().cloned().collect();
-                for path in event.paths {
-                    if let Some(project_root) = daemon::route_event(&path, &project_roots) {
-                        let project_root = project_root.clone();
-                        if let Some(ctx) = state.projects.get_mut(&project_root) {
-                            if ctx.filter.should_track(&path) {
-                                if let Some(event_type) = map_notify_event(&event.kind) {
-                                    ctx.debouncer.push(path, event_type, Instant::now());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(Err(e)) => {
-                eprintln!("Watcher error: {}", e);
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                // Expected, continue to debouncer check
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                flush_all_pending(&mut state);
-                return Err(UnfError::Watcher(WatcherError::Io(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "Watcher channel disconnected",
-                ))));
-            }
-        }
-
-        // Drain ready debouncers for all projects
-        let now = Instant::now();
-        for ctx in state.projects.values_mut() {
-            if let Some(batch) = ctx.debouncer.drain_if_ready(now) {
-                if !batch.is_empty() {
-                    runner::process_batch(batch, &ctx.engine, &ctx.root);
-                    if let Ok(sd) = crate::storage::resolve_storage_dir_canonical(&ctx.root) {
-                        runner::update_last_snapshot_time(&sd);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Flushes all pending debouncer batches for all projects.
-///
-/// This is called before daemon shutdown to ensure no events are lost.
-fn flush_all_pending(state: &mut daemon::DaemonState) {
-    for ctx in state.projects.values_mut() {
-        if ctx.debouncer.has_pending() {
-            if let Some(batch) = ctx.debouncer.force_drain() {
-                runner::process_batch(batch, &ctx.engine, &ctx.root);
-            }
-        }
+        runner::tick(&mut state)?;
     }
 }
 

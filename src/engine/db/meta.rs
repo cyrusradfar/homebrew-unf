@@ -12,6 +12,9 @@ use crate::error::DbError;
 /// Key holding the RFC 3339 time of the last successful real prune.
 pub(crate) const LAST_PRUNE_AT: &str = "last_prune_at";
 
+/// Key holding the completed baseline scan's settings fingerprint.
+pub(crate) const SCAN_MARKER: &str = "baseline_scan_marker";
+
 /// Reads one metadata value, or `None` when the key has never been written.
 ///
 /// A database that predates the `meta` table returns `DbError::Sqlite`; callers

@@ -9,14 +9,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, RecommendedWatcher};
 
 use super::debounce::Debouncer;
 use super::filter::Filter;
+use super::runner::ScanState;
 use crate::engine::Engine;
-use crate::error::{UnfError, WatcherError};
-use crate::storage;
-use crate::types::WatchSettings;
 
 /// Represents a single watched project within the global daemon.
 ///
@@ -32,6 +30,8 @@ pub struct ProjectContext {
     pub filter: Filter,
     /// Event debouncer for batching filesystem events.
     pub debouncer: Debouncer,
+    /// Cooperative baseline scan state (at most one cursor per project).
+    pub(crate) scan: ScanState,
 }
 
 /// Global state for the single-daemon architecture.
@@ -45,169 +45,6 @@ pub struct DaemonState {
     pub projects: HashMap<PathBuf, ProjectContext>,
     /// Channel receiver for filesystem events from all watched directories.
     pub rx: Receiver<Result<Event, notify::Error>>,
-}
-
-impl DaemonState {
-    /// Synchronizes the daemon's project set with the registry.
-    ///
-    /// Loads the current registry, identifies projects to add and remove,
-    /// and applies those changes. Log errors during addition but continue
-    /// (fail gracefully for individual projects).
-    ///
-    /// # Returns
-    ///
-    /// Returns `Ok(())` on success. Returns error only for fatal failures
-    /// (e.g., registry I/O error).
-    pub fn sync_with_registry(&mut self) -> Result<(), UnfError> {
-        // Load current registry
-        let registry = crate::registry::load()?;
-
-        // Map each registered path to its settings. This doubles as the
-        // "registered set" for the remove/add diff below, so the registry is
-        // loaded exactly once per sync.
-        let registered: HashMap<PathBuf, WatchSettings> = registry
-            .projects
-            .iter()
-            .map(|entry| (entry.path.clone(), entry.settings.clone()))
-            .collect();
-
-        // Find projects to remove: keys in self.projects not in registry
-        let to_remove: Vec<PathBuf> = self
-            .projects
-            .keys()
-            .filter(|path| !registered.contains_key(*path))
-            .cloned()
-            .collect();
-
-        // Find projects to add: paths in registry not in self.projects
-        let to_add: Vec<(PathBuf, WatchSettings)> = registered
-            .iter()
-            .filter(|(path, _)| !self.projects.contains_key(*path))
-            .map(|(path, settings)| (path.clone(), settings.clone()))
-            .collect();
-
-        // Find projects to reload: present in both sets, but the registry's
-        // WatchSettings no longer match the Filter the running context
-        // holds. Only the Filter is rebuilt (below) — the Engine, Debouncer,
-        // and OS watch registration are left untouched so unrelated projects
-        // keep their pending debounced events and this project's watch is
-        // not churned for a path that did not change.
-        //
-        // `unignored_dirs` is a `BTreeSet`, so `!=` on the whole struct is
-        // order-insensitive: a hand-edited `projects.json` with the same set
-        // written in a different order compares equal and does not trigger
-        // a spurious reload.
-        let to_reload: Vec<(PathBuf, WatchSettings)> = self
-            .projects
-            .iter()
-            .filter_map(|(path, ctx)| {
-                registered.get(path).and_then(|want| {
-                    (want != ctx.filter.settings()).then(|| (path.clone(), want.clone()))
-                })
-            })
-            .collect();
-
-        // Remove projects
-        for path in to_remove {
-            self.remove_project(&path);
-        }
-
-        // Add projects (log errors but continue)
-        for (path, settings) in to_add {
-            match self.add_project(&path, settings) {
-                Ok(()) => {
-                    // Project added successfully
-                }
-                Err(err) => {
-                    // Log and continue
-                    eprintln!("Failed to add project {}: {}", path.display(), err);
-                }
-            }
-        }
-
-        // Reload filters for projects whose settings changed (log and continue)
-        for (path, settings) in to_reload {
-            match Filter::new(&path, settings) {
-                Ok(filter) => {
-                    if let Some(ctx) = self.projects.get_mut(&path) {
-                        ctx.filter = filter;
-                    }
-                }
-                Err(err) => {
-                    eprintln!("Failed to reload filter for {}: {}", path.display(), err);
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Adds a new project to the daemon's watch set.
-    ///
-    /// Creates an Engine, Filter, and Debouncer for the project, and watches
-    /// the directory recursively. Checks for a stopped sentinel before proceeding.
-    ///
-    /// # Arguments
-    ///
-    /// * `path` - Canonical path to the project root
-    /// * `settings` - The registry entry's settings for this path.
-    ///   `sync_with_registry` reads this from the registry it already
-    ///   loaded, so it is passed in rather than read again here.
-    ///
-    /// # Returns
-    ///
-    /// Returns `Ok(())` on success, or an error if setup fails.
-    pub fn add_project(&mut self, path: &Path, settings: WatchSettings) -> Result<(), UnfError> {
-        // Check for stopped sentinel
-        let storage_dir = storage::resolve_storage_dir_canonical(path)?;
-        if storage::stopped_path(&storage_dir).exists() {
-            return Ok(());
-        }
-
-        // Create Engine
-        let engine = Engine::open(path, &storage_dir)?;
-
-        // Create Filter
-        let filter = Filter::new(path, settings)?;
-
-        // Create Debouncer
-        let debouncer = Debouncer::new();
-
-        // Watch the path
-        self.watcher
-            .watch(path, RecursiveMode::Recursive)
-            .map_err(WatcherError::from)?;
-
-        // Insert into projects map
-        let project_context = ProjectContext {
-            root: path.to_path_buf(),
-            engine,
-            filter,
-            debouncer,
-        };
-        self.projects.insert(path.to_path_buf(), project_context);
-
-        Ok(())
-    }
-
-    /// Removes a project from the daemon's watch set.
-    ///
-    /// Drains any pending events from the debouncer (discarding them),
-    /// unwatches the path, and removes the project from the map.
-    /// This is a best-effort operation: errors from unwatching are ignored.
-    ///
-    /// # Arguments
-    ///
-    /// * `path` - Canonical path to the project root
-    pub fn remove_project(&mut self, path: &Path) {
-        if let Some(mut context) = self.projects.remove(path) {
-            // Force drain the debouncer to discard any pending events
-            let _ = context.debouncer.force_drain();
-
-            // Unwatch the path (ignore errors — path may already be gone)
-            let _ = self.watcher.unwatch(path);
-        }
-    }
 }
 
 /// Routes a filesystem event path to its owning project root.
@@ -252,7 +89,49 @@ pub fn route_event<'a>(path: &Path, project_roots: &'a [PathBuf]) -> Option<&'a 
 
 #[cfg(test)]
 mod tests {
+    use super::super::runner;
     use super::*;
+    use crate::storage;
+    use crate::types::WatchSettings;
+    use crate::watcher::scan::scan_fingerprint;
+    use notify::Watcher;
+
+    fn complete_scans_map(projects: &mut HashMap<PathBuf, ProjectContext>) {
+        for _ in 0..1000 {
+            let all_idle = projects
+                .values()
+                .all(|ctx| matches!(ctx.scan, ScanState::Idle));
+            if all_idle {
+                return;
+            }
+            runner::step_pending_scans(projects);
+        }
+        panic!("baseline scan did not complete");
+    }
+
+    fn complete_scans(state: &mut DaemonState) {
+        complete_scans_map(&mut state.projects);
+    }
+
+    fn assert_pending(state: &DaemonState, path: &Path) {
+        assert!(matches!(state.projects[path].scan, ScanState::Pending(_)));
+    }
+
+    fn assert_idle(state: &DaemonState, path: &Path) {
+        assert!(matches!(state.projects[path].scan, ScanState::Idle));
+    }
+
+    fn register_and_sync(state: &mut DaemonState, path: &Path, settings: WatchSettings) {
+        crate::registry::register_project(path, Some(settings)).expect("register project");
+        state.sync_with_registry().expect("sync registry");
+    }
+
+    fn snapshots(state: &DaemonState, path: &Path) -> u64 {
+        state.projects[path]
+            .engine
+            .get_snapshot_count()
+            .expect("snapshot count")
+    }
 
     #[test]
     fn route_event_no_match() {
@@ -396,6 +275,7 @@ mod tests {
             engine,
             filter: Filter::new(&path, WatchSettings::default()).expect("create filter"),
             debouncer: Debouncer::new(),
+            scan: Default::default(),
         };
 
         state.projects.insert(path.clone(), context);
@@ -467,6 +347,7 @@ mod tests {
                 engine,
                 filter: Filter::new(&path, WatchSettings::default()).expect("create filter"),
                 debouncer: Debouncer::new(),
+                scan: Default::default(),
             };
             // Queue a pending debounced event. If sync rebuilds the whole
             // ProjectContext (the rejected alternative) instead of just the
@@ -611,6 +492,7 @@ mod tests {
                 engine,
                 filter: Filter::new(&path, WatchSettings::default()).expect("create filter"),
                 debouncer: Debouncer::new(),
+                scan: Default::default(),
             };
             // Queue a pending debounced event. If sync rebuilds the whole
             // ProjectContext (the rejected alternative) instead of just the
@@ -728,6 +610,7 @@ mod tests {
                 engine,
                 filter: Filter::new(&path, settings.clone()).expect("create filter"),
                 debouncer: Debouncer::new(),
+                scan: Default::default(),
             };
             assert!(
                 context.filter.gitignore_shadows("target"),
@@ -793,6 +676,7 @@ mod tests {
                 engine: a_engine,
                 filter: Filter::new(&a_path, WatchSettings::default()).expect("create filter A"),
                 debouncer: Debouncer::new(),
+                scan: Default::default(),
             };
             a_context.debouncer.push(
                 PathBuf::from("a.txt"),
@@ -814,6 +698,7 @@ mod tests {
                 engine: b_engine,
                 filter: Filter::new(&b_path, WatchSettings::default()).expect("create filter B"),
                 debouncer: Debouncer::new(),
+                scan: Default::default(),
             };
             b_context.debouncer.push(
                 PathBuf::from("b.txt"),
@@ -870,6 +755,445 @@ mod tests {
 
             let _ = state.watcher.unwatch(&a_path);
             let _ = state.watcher.unwatch(&b_path);
+        });
+    }
+    #[test]
+    fn add_project_scans_preexisting_file_and_writes_marker_and_sidecar() {
+        use tempfile::TempDir;
+
+        with_test_registry(|| {
+            let mut state = new_test_state();
+            let project = TempDir::new().expect("project");
+            let path = project.path().canonicalize().expect("canonicalize");
+            std::fs::write(path.join("existing.txt"), "hello\n").expect("write");
+            let storage_dir =
+                storage::resolve_storage_dir_canonical(&path).expect("resolve storage");
+            Engine::init(&path, &storage_dir).expect("init engine");
+
+            state
+                .add_project(&path, WatchSettings::default())
+                .expect("add project");
+            assert_pending(&state, &path);
+            complete_scans(&mut state);
+
+            let ctx = &state.projects[&path];
+            assert!(matches!(ctx.scan, ScanState::Idle));
+            assert_eq!(ctx.engine.get_snapshot_count().expect("count"), 1);
+            let history = ctx
+                .engine
+                .get_file_history("existing.txt")
+                .expect("history");
+            assert_eq!(history[0].event_type, crate::types::EventType::Create);
+            let expected = scan_fingerprint(&WatchSettings::default());
+            assert_eq!(ctx.engine.scan_marker().expect("marker"), Some(expected));
+            let sidecar = storage::last_snapshot_time_path(&storage_dir);
+            let contents = std::fs::read_to_string(&sidecar).expect("read sidecar");
+            contents
+                .trim()
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .expect("sidecar timestamp");
+
+            state.remove_project(&path);
+            std::fs::write(path.join("added-while-off.txt"), "offline\n").expect("write offline");
+            state
+                .add_project(&path, WatchSettings::default())
+                .expect("re-add project");
+            assert!(
+                matches!(state.projects[&path].scan, ScanState::Idle),
+                "matching marker must skip a second scan on re-add"
+            );
+            complete_scans(&mut state);
+            assert_eq!(
+                state.projects[&path]
+                    .engine
+                    .get_snapshot_count()
+                    .expect("count"),
+                1,
+                "unchanged matching marker must not add rows"
+            );
+            let _ = state.watcher.unwatch(&path);
+        });
+    }
+
+    #[test]
+    fn stale_marker_triggers_backfill_scan() {
+        use tempfile::TempDir;
+
+        with_test_registry(|| {
+            let mut state = new_test_state();
+            let project = TempDir::new().expect("project");
+            let path = project.path().canonicalize().expect("canonicalize");
+            std::fs::write(path.join("notes.txt"), "backfill\n").expect("write");
+            let storage_dir =
+                storage::resolve_storage_dir_canonical(&path).expect("resolve storage");
+            let engine = Engine::init(&path, &storage_dir).expect("init engine");
+            engine
+                .set_scan_marker("v1:force=0:dirs=5:stale;")
+                .expect("stale marker");
+            drop(engine);
+
+            state
+                .add_project(&path, WatchSettings::default())
+                .expect("add project");
+            assert_pending(&state, &path);
+            complete_scans(&mut state);
+
+            let ctx = &state.projects[&path];
+            assert_eq!(ctx.engine.get_snapshot_count().expect("count"), 1);
+            assert_eq!(
+                ctx.engine.scan_marker().expect("marker"),
+                Some(scan_fingerprint(&WatchSettings::default()))
+            );
+            let _ = state.watcher.unwatch(&path);
+        });
+    }
+
+    #[test]
+    fn settings_reload_replaces_cursor_and_toggle_adds_no_duplicates() {
+        use tempfile::TempDir;
+
+        with_test_registry(|| {
+            let mut state = new_test_state();
+            let project = TempDir::new().expect("project");
+            let path = project.path().canonicalize().expect("canonicalize");
+            std::fs::write(path.join("visible.txt"), "visible\n").expect("write visible");
+            std::fs::write(path.join(".hidden.txt"), "hidden\n").expect("write hidden");
+            let storage_dir =
+                storage::resolve_storage_dir_canonical(&path).expect("resolve storage");
+            Engine::init(&path, &storage_dir).expect("init engine");
+
+            let default = WatchSettings::default();
+            let forced = WatchSettings {
+                force_watch_gitignore: true,
+                ..Default::default()
+            };
+            register_and_sync(&mut state, &path, default.clone());
+            assert_pending(&state, &path);
+
+            // Interrupt after one batch: visible is captured, hidden is not,
+            // and no completion marker is written yet.
+            runner::step_pending_scans(&mut state.projects);
+            assert_eq!(
+                state.projects[&path].engine.scan_marker().expect("marker"),
+                None
+            );
+            assert_eq!(snapshots(&state, &path), 1);
+
+            // Settings reload replaces the pending cursor rather than stacking.
+            register_and_sync(&mut state, &path, forced.clone());
+            let ScanState::Pending(scan) = &state.projects[&path].scan else {
+                panic!("reload must start a fresh scan");
+            };
+            assert_eq!(scan.fingerprint, scan_fingerprint(&forced));
+            assert_eq!(scan.paths_processed, 0, "old cursor must be dropped");
+            complete_scans(&mut state);
+
+            assert_eq!(snapshots(&state, &path), 2);
+            let store_size = state.projects[&path]
+                .engine
+                .get_store_size()
+                .expect("store size");
+
+            // Narrowing keeps history and dedups unchanged files on the scan.
+            register_and_sync(&mut state, &path, default);
+            assert_pending(&state, &path);
+            complete_scans(&mut state);
+            assert_eq!(snapshots(&state, &path), 2);
+            assert_eq!(
+                state.projects[&path]
+                    .engine
+                    .get_file_history(".hidden.txt")
+                    .expect("hidden history")
+                    .len(),
+                1,
+                "narrowing must keep prior history"
+            );
+
+            // Turning the setting back on adds no duplicate rows or objects.
+            register_and_sync(&mut state, &path, forced.clone());
+            assert_pending(&state, &path);
+            complete_scans(&mut state);
+            assert_eq!(snapshots(&state, &path), 2);
+            assert_eq!(
+                state.projects[&path]
+                    .engine
+                    .get_store_size()
+                    .expect("store size"),
+                store_size
+            );
+            assert_eq!(
+                state.projects[&path].engine.scan_marker().expect("marker"),
+                Some(scan_fingerprint(&forced))
+            );
+            let _ = state.watcher.unwatch(&path);
+        });
+    }
+
+    #[test]
+    fn missing_root_leaves_marker_unwritten_and_retries() {
+        use tempfile::TempDir;
+
+        with_test_registry(|| {
+            let parent = TempDir::new().expect("parent");
+            let project_root = parent.path().join("later-project");
+            let storage_dir =
+                storage::resolve_storage_dir_canonical(&project_root).expect("resolve storage");
+            let engine = Engine::init(&project_root, &storage_dir).expect("init engine");
+            let filter =
+                Filter::new(&project_root, WatchSettings::default()).expect("create filter");
+            let mut projects = HashMap::new();
+            projects.insert(
+                project_root.clone(),
+                ProjectContext {
+                    root: project_root.clone(),
+                    engine,
+                    filter,
+                    debouncer: Debouncer::new(),
+                    scan: ScanState::Idle,
+                },
+            );
+
+            runner::prepare_scan(projects.get_mut(&project_root).expect("context"));
+            assert!(matches!(projects[&project_root].scan, ScanState::Retry));
+            assert_eq!(
+                projects[&project_root]
+                    .engine
+                    .scan_marker()
+                    .expect("marker"),
+                None
+            );
+
+            std::fs::create_dir(&project_root).expect("create root");
+            std::fs::write(project_root.join("late.txt"), "late\n").expect("write");
+            complete_scans_map(&mut projects);
+            assert_eq!(
+                projects[&project_root]
+                    .engine
+                    .get_snapshot_count()
+                    .expect("count"),
+                1
+            );
+            assert_eq!(
+                projects[&project_root]
+                    .engine
+                    .scan_marker()
+                    .expect("marker"),
+                Some(scan_fingerprint(&WatchSettings::default()))
+            );
+            assert!(storage::last_snapshot_time_path(&storage_dir).exists());
+        });
+    }
+
+    #[test]
+    fn bounded_scan_yields_batches_and_remove_drops_cursor() {
+        use tempfile::TempDir;
+
+        with_test_registry(|| {
+            let mut state = new_test_state();
+            let project = TempDir::new().expect("project");
+            let path = project.path().canonicalize().expect("canonicalize");
+            for i in 0..30 {
+                std::fs::write(path.join(format!("file_{i:02}.txt")), format!("file {i}\n"))
+                    .expect("write");
+            }
+            let storage_dir =
+                storage::resolve_storage_dir_canonical(&path).expect("resolve storage");
+            Engine::init(&path, &storage_dir).expect("init engine");
+
+            state
+                .add_project(&path, WatchSettings::default())
+                .expect("add project");
+            assert_pending(&state, &path);
+            runner::step_pending_scans(&mut state.projects);
+            assert!(
+                matches!(state.projects[&path].scan, ScanState::Pending(_)),
+                "30 files must span multiple bounded batches"
+            );
+            assert_eq!(
+                snapshots(&state, &path),
+                runner::SCAN_BATCH_SIZE as u64,
+                "one tick processes exactly one bounded batch"
+            );
+
+            state.remove_project(&path);
+            assert!(!state.projects.contains_key(&path));
+            let engine = Engine::open(&path, &storage_dir).expect("reopen");
+            assert_eq!(
+                engine.scan_marker().expect("marker"),
+                None,
+                "removing mid-scan must leave the marker unwritten"
+            );
+
+            state
+                .add_project(&path, WatchSettings::default())
+                .expect("retry project");
+            assert_pending(&state, &path);
+
+            let other = TempDir::new().expect("other project");
+            let other_path = other.path().canonicalize().expect("canonicalize other");
+            std::fs::write(other_path.join("other.txt"), "other\n").expect("write other");
+            let other_storage =
+                storage::resolve_storage_dir_canonical(&other_path).expect("other storage");
+            Engine::init(&other_path, &other_storage).expect("init other engine");
+            state
+                .add_project(&other_path, WatchSettings::default())
+                .expect("add other");
+
+            complete_scans(&mut state);
+            assert_eq!(
+                snapshots(&state, &path),
+                30,
+                "interrupted scan retry must dedup the 25 files already captured"
+            );
+            assert_eq!(
+                state.projects[&path]
+                    .engine
+                    .get_file_history("file_00.txt")
+                    .expect("history")
+                    .len(),
+                1
+            );
+            assert_eq!(
+                snapshots(&state, &other_path),
+                1,
+                "daemon must keep scanning other projects after a removal"
+            );
+            let _ = state.watcher.unwatch(&path);
+            let _ = state.watcher.unwatch(&other_path);
+        });
+    }
+
+    #[cfg(unix)]
+    fn setup_bulk_project() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        use tempfile::TempDir;
+        let project = TempDir::new().expect("project");
+        let path = project.path().canonicalize().expect("canonicalize");
+        for i in 0..30 {
+            std::fs::write(path.join(format!("file_{i:02}.txt")), format!("file {i}\n"))
+                .expect("write");
+        }
+        let storage_dir = storage::resolve_storage_dir_canonical(&path).expect("resolve storage");
+        Engine::init(&path, &storage_dir).expect("init engine");
+        (project, path, storage_dir)
+    }
+
+    #[cfg(unix)]
+    fn push_live_events_during_scan(state: &mut DaemonState, path: &Path) {
+        use crate::types::EventType;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        let live_new = path.join("live_new.txt");
+        std::fs::write(&live_new, "new\n").expect("write new");
+        std::fs::write(path.join("file_00.txt"), "modified\n").expect("modify");
+        std::fs::remove_file(path.join("file_01.txt")).expect("remove");
+        std::fs::set_permissions(
+            path.join("file_02.txt"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("chmod");
+        let link = path.join("live.link");
+        std::os::unix::fs::symlink("file_00.txt", &link).expect("symlink");
+
+        let now = Instant::now();
+        let ctx = state.projects.get_mut(path).expect("context");
+        ctx.debouncer.push(live_new, EventType::Create, now);
+        ctx.debouncer
+            .push(path.join("file_00.txt"), EventType::Modify, now);
+        // FSEvents can deliver Remove followed by a trailing Modify; the
+        // debouncer keeps the last event, so this must still be a Delete.
+        ctx.debouncer
+            .push(path.join("file_01.txt"), EventType::Modify, now);
+        ctx.debouncer
+            .push(path.join("file_02.txt"), EventType::Modify, now);
+        ctx.debouncer.push(link.clone(), EventType::Create, now);
+        runner::flush_all_pending(&mut state.projects);
+
+        // Retarget the symlink while the scan cursor is still pending.
+        std::fs::remove_file(&link).expect("remove link");
+        std::os::unix::fs::symlink("live_new.txt", &link).expect("retarget");
+        state
+            .projects
+            .get_mut(path)
+            .expect("context")
+            .debouncer
+            .push(link, EventType::Modify, Instant::now());
+        runner::flush_all_pending(&mut state.projects);
+    }
+
+    #[cfg(unix)]
+    fn assert_bulk_and_new_history(ctx: &ProjectContext) {
+        use crate::types::EventType;
+        for i in 3..30 {
+            let rel = format!("file_{i:02}.txt");
+            let history = ctx.engine.get_file_history(&rel).expect("history");
+            assert_eq!(history.len(), 1, "{rel} must not be duplicated");
+            assert_eq!(history[0].event_type, EventType::Create);
+        }
+        let new_history = ctx
+            .engine
+            .get_file_history("live_new.txt")
+            .expect("history");
+        assert_eq!(new_history.len(), 1);
+        assert_eq!(new_history[0].event_type, EventType::Create);
+    }
+
+    #[cfg(unix)]
+    fn assert_modified_and_deleted_history(ctx: &ProjectContext) {
+        use crate::types::EventType;
+        let modified = ctx.engine.get_file_history("file_00.txt").expect("history");
+        assert!(modified.len() <= 2);
+        assert_eq!(modified[0].event_type, EventType::Modify);
+        assert_eq!(
+            modified[0].content_hash,
+            crate::engine::cas::hash_content(b"modified\n")
+        );
+
+        let deleted = ctx.engine.get_file_history("file_01.txt").expect("history");
+        assert!(deleted.len() <= 2);
+        assert_eq!(deleted[0].event_type, EventType::Delete);
+    }
+
+    #[cfg(unix)]
+    fn assert_chmod_and_symlink_history(ctx: &ProjectContext) {
+        use crate::types::EventType;
+        let chmodded = ctx.engine.get_file_history("file_02.txt").expect("history");
+        assert!(chmodded.len() <= 2);
+        assert_eq!(chmodded[0].file_mode, Some(0o755));
+
+        let symlink_history = ctx.engine.get_file_history("live.link").expect("history");
+        assert_eq!(symlink_history.len(), 2);
+        assert_eq!(symlink_history[0].event_type, EventType::Modify);
+        assert_eq!(
+            ctx.engine
+                .load_content(&symlink_history[0].content_hash)
+                .expect("link content"),
+            b"live_new.txt"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_events_during_scan_are_not_lost_or_duplicated() {
+        with_test_registry(|| {
+            let (_project, path, _storage_dir) = setup_bulk_project();
+            let mut state = new_test_state();
+            state
+                .add_project(&path, WatchSettings::default())
+                .expect("add project");
+            runner::step_pending_scans(&mut state.projects);
+            assert_pending(&state, &path);
+            assert_eq!(snapshots(&state, &path), runner::SCAN_BATCH_SIZE as u64);
+
+            push_live_events_during_scan(&mut state, &path);
+            complete_scans(&mut state);
+            assert_idle(&state, &path);
+            let ctx = &state.projects[&path];
+            assert!(ctx.engine.scan_marker().expect("marker").is_some());
+            assert_bulk_and_new_history(ctx);
+            assert_modified_and_deleted_history(ctx);
+            assert_chmod_and_symlink_history(ctx);
+            let _ = state.watcher.unwatch(&path);
         });
     }
 }

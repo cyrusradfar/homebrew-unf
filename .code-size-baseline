@@ -13,13 +13,13 @@ src/cli/restore.rs 308 1
 src/cli/session.rs 237 1
 src/cli/status.rs 405 1
 src/cli/stop.rs 181 1
-src/cli/watch.rs 442 1
+src/cli/watch.rs 188 0
 src/engine/cas.rs 289 0
 src/engine/db/query.rs 469 0
 src/engine/mod.rs 596 0
 src/main.rs 716 1
 src/process.rs 336 0
 src/sentinel.rs 904 1
-src/watcher/daemon.rs 252 1
+src/watcher/daemon.rs 89 0
 src/watcher/filter.rs 621 0
-src/watcher/mod.rs 174 1
+src/watcher/mod.rs 113 0

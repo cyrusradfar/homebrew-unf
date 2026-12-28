@@ -16,6 +16,148 @@ use common::{isolated_cmd, resolve_storage_dir_isolated, unf_cmd, IsolatedDaemon
 use unfudged::engine::Engine;
 use unfudged::types::EventType;
 
+fn status_json(unf_home: &std::path::Path, project: &std::path::Path) -> serde_json::Value {
+    let out = isolated_cmd(unf_home)
+        .current_dir(project)
+        .arg("--json")
+        .arg("status")
+        .output()
+        .expect("Failed to run status");
+    assert!(
+        out.status.success(),
+        "status --json failed: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("status --json must emit JSON")
+}
+
+fn wait_for_snapshot_count(unf_home: &std::path::Path, project: &std::path::Path, min: u64) -> u64 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let count = status_json(unf_home, project)["snapshots"]
+            .as_u64()
+            .unwrap_or(0);
+        if count >= min {
+            return count;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {min} snapshots (last {count})"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn has_history(unf_home: &std::path::Path, project: &std::path::Path, rel_path: &str) -> bool {
+    isolated_cmd(unf_home)
+        .current_dir(project)
+        .arg("log")
+        .arg(rel_path)
+        .output()
+        .expect("run log")
+        .status
+        .success()
+}
+
+fn latest_log_event(
+    unf_home: &std::path::Path,
+    project: &std::path::Path,
+    rel_path: &str,
+) -> Option<String> {
+    let out = isolated_cmd(unf_home)
+        .current_dir(project)
+        .arg("--json")
+        .arg("log")
+        .arg(rel_path)
+        .output()
+        .expect("run log --json");
+    if !out.status.success() {
+        return None;
+    }
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("log --json must emit JSON");
+    json["entries"].as_array()?.first()?["event"]
+        .as_str()
+        .map(String::from)
+}
+
+fn wait_for_latest_event(
+    unf_home: &std::path::Path,
+    project: &std::path::Path,
+    rel_path: &str,
+    expected: &str,
+) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let event = latest_log_event(unf_home, project, rel_path);
+        if event.as_deref() == Some(expected) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {rel_path} latest event {expected}, got {event:?}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn wait_for_cat_content(
+    unf_home: &std::path::Path,
+    project: &std::path::Path,
+    rel_path: &str,
+    expected: &str,
+) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let out = isolated_cmd(unf_home)
+            .current_dir(project)
+            .arg("--json")
+            .arg("cat")
+            .arg(rel_path)
+            .arg("--at")
+            .arg("2099-01-01T00:00:00Z")
+            .output()
+            .expect("run cat --json");
+        if out.status.success() {
+            let json: serde_json::Value =
+                serde_json::from_slice(&out.stdout).expect("cat --json must emit JSON");
+            if json["content"].as_str() == Some(expected) {
+                return;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {rel_path} content"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn wait_for_sidecar_change(
+    unf_home: &std::path::Path,
+    project: &std::path::Path,
+    previous: Option<&str>,
+) -> String {
+    let sidecar = resolve_storage_dir_isolated(unf_home, project).join("last_snapshot_time");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(contents) = fs::read_to_string(&sidecar) {
+            let trimmed = contents.trim().to_string();
+            if !trimmed.is_empty() && previous != Some(trimmed.as_str()) {
+                trimmed
+                    .parse::<chrono::DateTime<chrono::Utc>>()
+                    .expect("sidecar timestamp");
+                return trimmed;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for baseline scan sidecar update"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 #[test]
 fn watch_creates_storage_directory() {
     let temp = TempDir::new().expect("Failed to create temp dir");
@@ -249,14 +391,14 @@ fn log_with_file_history() {
         .success();
     let _guard = IsolatedDaemonGuard::new(unf_home.path());
 
-    // Give daemon time to start and snapshot the file
-    thread::sleep(Duration::from_millis(200));
+    // Wait for the baseline scan to record the pre-existing file.
+    wait_for_snapshot_count(unf_home.path(), temp.path(), 1);
 
     // Modify the file
     fs::write(&test_file, "modified content").expect("Failed to modify test file");
 
-    // Wait for debounce window (3+ seconds) plus processing time
-    thread::sleep(Duration::from_millis(3500));
+    // Wait for the live modify snapshot.
+    wait_for_snapshot_count(unf_home.path(), temp.path(), 2);
 
     // Query log
     let mut log_cmd = isolated_cmd(unf_home.path());
@@ -421,8 +563,8 @@ fn restore_dry_run_shows_what_would_be_restored() {
         .success();
     let _guard = IsolatedDaemonGuard::new(unf_home.path());
 
-    // Give daemon time to snapshot
-    thread::sleep(Duration::from_millis(200));
+    // Wait for the baseline scan to record the pre-existing file.
+    wait_for_snapshot_count(unf_home.path(), temp.path(), 1);
 
     // Try dry-run restore (won't restore anything since it's immediate)
     let mut restore_cmd = isolated_cmd(unf_home.path());
@@ -864,7 +1006,7 @@ fn restore_yes_flag_works() {
         .assert()
         .success();
     let _guard = IsolatedDaemonGuard::new(unf_home.path());
-    thread::sleep(Duration::from_millis(200));
+    wait_for_snapshot_count(unf_home.path(), temp.path(), 1);
 
     // Restore with --yes (should succeed without prompt)
     let mut restore_cmd = isolated_cmd(unf_home.path());
@@ -894,7 +1036,7 @@ fn restore_y_flag_works() {
         .assert()
         .success();
     let _guard = IsolatedDaemonGuard::new(unf_home.path());
-    thread::sleep(Duration::from_millis(200));
+    wait_for_snapshot_count(unf_home.path(), temp.path(), 1);
 
     // Restore with -y (short form, should succeed without prompt)
     let mut restore_cmd = isolated_cmd(unf_home.path());
@@ -1900,14 +2042,13 @@ fn log_stats_with_file_history() {
         .success();
     let _guard = IsolatedDaemonGuard::new(unf_home.path());
 
-    // Wait for debounce
-    thread::sleep(Duration::from_millis(4000));
+    // Wait for the baseline scan, then for the live modify snapshot.
+    wait_for_snapshot_count(unf_home.path(), temp.path(), 1);
 
     // Modify the file
     fs::write(&test_file, "line 1\nline 2 modified\nline 3\nline 4\n").expect("modify file");
 
-    // Wait for debounce
-    thread::sleep(Duration::from_millis(4000));
+    wait_for_snapshot_count(unf_home.path(), temp.path(), 2);
 
     // Log with --stats should show +/- counts
     let mut log_cmd = isolated_cmd(unf_home.path());
@@ -2714,14 +2855,13 @@ fn log_sessions_json() {
         .success();
     let _guard = IsolatedDaemonGuard::new(unf_home.path());
 
-    // Give daemon time to start and snapshot the file
-    thread::sleep(Duration::from_millis(200));
+    // Wait for baseline scan, then live modify.
+    wait_for_snapshot_count(unf_home.path(), temp.path(), 1);
 
     // Modify the file
     fs::write(&test_file, "modified content").expect("Failed to modify test file");
 
-    // Wait for debounce window (3+ seconds) plus processing time
-    thread::sleep(Duration::from_millis(3500));
+    wait_for_snapshot_count(unf_home.path(), temp.path(), 2);
 
     // Query log --sessions --json
     let mut log_cmd = isolated_cmd(unf_home.path());
@@ -3095,14 +3235,13 @@ fn diff_session_latest() {
         .success();
     let _guard = IsolatedDaemonGuard::new(unf_home.path());
 
-    // Give daemon time to start and snapshot the file
-    thread::sleep(Duration::from_millis(200));
+    // Wait for baseline scan, then live modify.
+    wait_for_snapshot_count(unf_home.path(), temp.path(), 1);
 
     // Modify the file
     fs::write(&test_file, "modified content").expect("Failed to modify test file");
 
-    // Wait for debounce window (3+ seconds) plus processing time
-    thread::sleep(Duration::from_millis(3500));
+    wait_for_snapshot_count(unf_home.path(), temp.path(), 2);
 
     // Run diff with --session in JSON mode
     let mut diff_cmd = isolated_cmd(unf_home.path());
@@ -3140,8 +3279,7 @@ fn restore_session_validates_conflicts() {
         .success();
     let _guard = IsolatedDaemonGuard::new(unf_home.path());
 
-    // Give daemon time to start and snapshot the file
-    thread::sleep(Duration::from_millis(200));
+    wait_for_snapshot_count(unf_home.path(), temp.path(), 1);
 
     // Try to use both --session and --at (should fail)
     let mut restore_cmd = isolated_cmd(unf_home.path());
@@ -3173,8 +3311,7 @@ fn diff_session_conflicts_with_at() {
         .success();
     let _guard = IsolatedDaemonGuard::new(unf_home.path());
 
-    // Give daemon time to start and snapshot the file
-    thread::sleep(Duration::from_millis(200));
+    wait_for_snapshot_count(unf_home.path(), temp.path(), 1);
 
     // Try to use both --session and --at (should fail)
     let mut diff_cmd = isolated_cmd(unf_home.path());
@@ -3860,4 +3997,266 @@ fn status_json_surface_is_unchanged_and_store_bytes_is_this_project() {
         expected,
         "store_bytes must stay this project's object size, not the total"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Baseline scan (BS-03)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn watch_json_first_response_stays_started_with_preexisting_files() {
+    let temp = TempDir::new().expect("Failed to create temp dir");
+    let unf_home = TempDir::new().expect("Failed to create UNF_HOME");
+    let _guard = IsolatedDaemonGuard::new(unf_home.path());
+    fs::write(temp.path().join("existing.txt"), "already here\n").expect("write existing");
+
+    let out = isolated_cmd(unf_home.path())
+        .current_dir(temp.path())
+        .arg("--json")
+        .arg("watch")
+        .output()
+        .expect("run watch --json");
+    assert!(
+        out.status.success(),
+        "watch --json failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("watch --json must emit JSON");
+    assert_eq!(json["status"], "started");
+    assert!(
+        json.get("snapshots_preserved").is_none(),
+        "first watch with baseline files must not report snapshots_preserved: {json}"
+    );
+
+    wait_for_snapshot_count(unf_home.path(), temp.path(), 1);
+    assert!(has_history(unf_home.path(), temp.path(), "existing.txt"));
+}
+
+#[cfg(unix)]
+#[test]
+fn baseline_scan_restores_preexisting_files_after_unedited_delete() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new().expect("Failed to create temp dir");
+    let unf_home = TempDir::new().expect("Failed to create UNF_HOME");
+    let _guard = IsolatedDaemonGuard::new(unf_home.path());
+
+    let notes = temp.path().join("notes.txt");
+    let script = temp.path().join("run.sh");
+    let link = temp.path().join("link.md");
+    let broken = temp.path().join("broken.link");
+    fs::write(&notes, "baseline notes\n").expect("write notes");
+    fs::write(&script, "#!/bin/sh\necho baseline\n").expect("write script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod script");
+    std::os::unix::fs::symlink("notes.txt", &link).expect("symlink link");
+    std::os::unix::fs::symlink("missing-target", &broken).expect("broken symlink");
+
+    isolated_cmd(unf_home.path())
+        .current_dir(temp.path())
+        .arg("watch")
+        .assert()
+        .success();
+    wait_for_snapshot_count(unf_home.path(), temp.path(), 4);
+    let target_time = chrono::Utc::now().to_rfc3339();
+
+    fs::remove_file(&notes).expect("remove notes");
+    fs::remove_file(&script).expect("remove script");
+    fs::remove_file(&link).expect("remove link");
+    fs::remove_file(&broken).expect("remove broken");
+
+    for rel in ["notes.txt", "run.sh", "link.md", "broken.link"] {
+        wait_for_latest_event(unf_home.path(), temp.path(), rel, "deleted");
+    }
+
+    let outside = TempDir::new().expect("Failed to create unrelated cwd");
+    isolated_cmd(unf_home.path())
+        .current_dir(outside.path())
+        .arg("--project")
+        .arg(temp.path())
+        .arg("restore")
+        .arg("--at")
+        .arg(&target_time)
+        .arg("-y")
+        .assert()
+        .success();
+
+    assert_eq!(
+        fs::read_to_string(&notes).expect("read notes"),
+        "baseline notes\n"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&script)
+            .expect("script metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+    assert_eq!(
+        fs::read_link(&link).expect("read link"),
+        std::path::PathBuf::from("notes.txt")
+    );
+    assert_eq!(
+        fs::read_link(&broken).expect("read broken link"),
+        std::path::PathBuf::from("missing-target")
+    );
+}
+
+#[test]
+fn settings_change_scans_newly_eligible_files_without_duplicates() {
+    let temp = TempDir::new().expect("Failed to create temp dir");
+    let unf_home = TempDir::new().expect("Failed to create UNF_HOME");
+    let _guard = IsolatedDaemonGuard::new(unf_home.path());
+
+    fs::write(temp.path().join("keep.txt"), "keep\n").expect("write keep");
+    fs::write(temp.path().join(".hidden.txt"), "hidden\n").expect("write hidden");
+    fs::create_dir_all(temp.path().join("target")).expect("mkdir target");
+    fs::write(temp.path().join("target/out.txt"), "out\n").expect("write out");
+
+    isolated_cmd(unf_home.path())
+        .current_dir(temp.path())
+        .arg("watch")
+        .assert()
+        .success();
+    let mut sidecar = wait_for_sidecar_change(unf_home.path(), temp.path(), None);
+    wait_for_snapshot_count(unf_home.path(), temp.path(), 1);
+    assert!(!has_history(unf_home.path(), temp.path(), "target/out.txt"));
+    assert!(!has_history(unf_home.path(), temp.path(), ".hidden.txt"));
+
+    isolated_cmd(unf_home.path())
+        .current_dir(temp.path())
+        .arg("watch")
+        .arg("--unignore-dir")
+        .arg("target")
+        .assert()
+        .success();
+    sidecar = wait_for_sidecar_change(unf_home.path(), temp.path(), Some(&sidecar));
+    let after_unignore = wait_for_snapshot_count(unf_home.path(), temp.path(), 2);
+    assert!(has_history(unf_home.path(), temp.path(), "target/out.txt"));
+    assert!(!has_history(unf_home.path(), temp.path(), ".hidden.txt"));
+
+    isolated_cmd(unf_home.path())
+        .current_dir(temp.path())
+        .arg("watch")
+        .arg("--unignore-dir")
+        .arg("target")
+        .arg("--force-watch-gitignore")
+        .assert()
+        .success();
+    sidecar = wait_for_sidecar_change(unf_home.path(), temp.path(), Some(&sidecar));
+    let after_force = wait_for_snapshot_count(unf_home.path(), temp.path(), 3);
+    assert!(has_history(unf_home.path(), temp.path(), ".hidden.txt"));
+    let store_bytes = status_json(unf_home.path(), temp.path())["store_bytes"]
+        .as_u64()
+        .expect("store_bytes");
+
+    // Narrow settings: keep history, scan with the default filter, add nothing.
+    isolated_cmd(unf_home.path())
+        .current_dir(temp.path())
+        .arg("watch")
+        .assert()
+        .success();
+    sidecar = wait_for_sidecar_change(unf_home.path(), temp.path(), Some(&sidecar));
+    assert_eq!(
+        status_json(unf_home.path(), temp.path())["snapshots"].as_u64(),
+        Some(after_force)
+    );
+    assert!(has_history(unf_home.path(), temp.path(), ".hidden.txt"));
+
+    // Widen again: unchanged files add no duplicate rows or CAS objects.
+    isolated_cmd(unf_home.path())
+        .current_dir(temp.path())
+        .arg("watch")
+        .arg("--unignore-dir")
+        .arg("target")
+        .arg("--force-watch-gitignore")
+        .assert()
+        .success();
+    let _sidecar = wait_for_sidecar_change(unf_home.path(), temp.path(), Some(&sidecar));
+    let status = status_json(unf_home.path(), temp.path());
+    assert_eq!(status["snapshots"].as_u64(), Some(after_force));
+    assert_eq!(status["store_bytes"].as_u64(), Some(store_bytes));
+    assert!(
+        after_unignore >= 2,
+        "newly eligible target file must be scanned"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn large_baseline_scan_crosses_batches_with_live_events() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new().expect("Failed to create temp dir");
+    let unf_home = TempDir::new().expect("Failed to create UNF_HOME");
+    let _guard = IsolatedDaemonGuard::new(unf_home.path());
+
+    for i in 0..60 {
+        fs::write(
+            temp.path().join(format!("bulk_{i:02}.txt")),
+            format!("bulk content {i}\n"),
+        )
+        .expect("write bulk");
+    }
+
+    isolated_cmd(unf_home.path())
+        .current_dir(temp.path())
+        .arg("watch")
+        .assert()
+        .success();
+    wait_for_snapshot_count(unf_home.path(), temp.path(), 1);
+
+    fs::write(temp.path().join("live_new.txt"), "new during scan\n").expect("write new");
+    fs::write(temp.path().join("bulk_59.txt"), "modified during scan\n").expect("modify");
+    fs::remove_file(temp.path().join("bulk_58.txt")).expect("delete");
+    let script = temp.path().join("bulk_57.txt");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+    std::os::unix::fs::symlink("bulk_59.txt", temp.path().join("live.link")).expect("symlink");
+
+    // FSEvents may coalesce Create+Write into Modify, so assert recorded
+    // content rather than the event label for newly created paths.
+    wait_for_cat_content(
+        unf_home.path(),
+        temp.path(),
+        "live_new.txt",
+        "new during scan\n",
+    );
+    wait_for_cat_content(
+        unf_home.path(),
+        temp.path(),
+        "bulk_59.txt",
+        "modified during scan\n",
+    );
+    wait_for_latest_event(unf_home.path(), temp.path(), "bulk_58.txt", "deleted");
+    wait_for_cat_content(unf_home.path(), temp.path(), "live.link", "bulk_59.txt");
+
+    let storage_dir = resolve_storage_dir_isolated(unf_home.path(), temp.path());
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let engine = Engine::open(temp.path(), &storage_dir).expect("open engine");
+        let future = chrono::Utc::now() + chrono::Duration::hours(1);
+        let latest = engine
+            .get_latest_snapshot_for_file("bulk_57.txt", future)
+            .expect("latest lookup");
+        if latest.and_then(|snapshot| snapshot.file_mode) == Some(0o755) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for chmod snapshot"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    // Every untouched pre-existing file is captured exactly once.
+    wait_for_snapshot_count(unf_home.path(), temp.path(), 60);
+    for i in 0..57 {
+        let rel = format!("bulk_{i:02}.txt");
+        assert_eq!(
+            latest_log_event(unf_home.path(), temp.path(), &rel).as_deref(),
+            Some("created"),
+            "{rel} must be recorded by the baseline scan"
+        );
+    }
 }

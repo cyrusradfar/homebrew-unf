@@ -10,8 +10,36 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::error::WatcherError;
+use crate::types::WatchSettings;
 
 use super::filter::Filter;
+
+/// Returns a stable fingerprint of the filter-relevant watch settings.
+///
+/// Encodes `force_watch_gitignore` and the sorted `unignored_dirs` list with
+/// length prefixes so distinct lists cannot collide. Used as the baseline
+/// scan completion marker value.
+pub fn scan_fingerprint(settings: &WatchSettings) -> String {
+    let mut dirs: Vec<&str> = settings.unignored_dirs.iter().map(String::as_str).collect();
+    dirs.sort_unstable();
+    let mut fingerprint = String::from(if settings.force_watch_gitignore {
+        "v1:force=1:dirs="
+    } else {
+        "v1:force=0:dirs="
+    });
+    for dir in dirs {
+        fingerprint.push_str(&dir.len().to_string());
+        fingerprint.push(':');
+        fingerprint.push_str(dir);
+        fingerprint.push(';');
+    }
+    fingerprint
+}
+
+/// True when a stored baseline scan marker matches the current settings.
+pub fn scan_marker_matches(marker: Option<&str>, settings: &WatchSettings) -> bool {
+    marker.is_some_and(|stored| stored == scan_fingerprint(settings))
+}
 
 /// One open directory frame on the traversal stack.
 struct DirFrame {
@@ -194,6 +222,39 @@ mod tests {
             force_watch_gitignore: force,
             unignored_dirs: unignored.iter().map(|dir| dir.to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn fingerprint_is_stable_and_sensitive_to_both_fields() {
+        let base = settings(false, &["target", "dist"]);
+        assert_eq!(
+            scan_fingerprint(&base),
+            scan_fingerprint(&settings(false, &["dist", "target"]))
+        );
+        assert_ne!(
+            scan_fingerprint(&base),
+            scan_fingerprint(&settings(true, &["target", "dist"]))
+        );
+        assert_ne!(
+            scan_fingerprint(&base),
+            scan_fingerprint(&settings(false, &["target"]))
+        );
+        assert_ne!(
+            scan_fingerprint(&settings(false, &["a", "b"])),
+            scan_fingerprint(&settings(false, &["a;b"]))
+        );
+    }
+
+    #[test]
+    fn marker_matches_only_exact_current_fingerprint() {
+        let current = settings(false, &["target"]);
+        let marker = scan_fingerprint(&current);
+        assert!(scan_marker_matches(Some(&marker), &current));
+        assert!(!scan_marker_matches(None, &current));
+        assert!(!scan_marker_matches(
+            Some(&marker),
+            &settings(false, &["target", "dist"])
+        ));
     }
 
     /// Collects every batch until exhaustion, asserting batch bounds and

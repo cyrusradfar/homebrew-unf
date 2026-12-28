@@ -75,12 +75,22 @@ pub(super) fn prepare_create_or_modify(
 }
 
 impl Engine {
+    /// Reads the completed baseline scan marker fingerprint, if any.
+    pub(crate) fn scan_marker(&self) -> Result<Option<String>, UnfError> {
+        Ok(db::meta::get_meta(&self.conn, db::meta::SCAN_MARKER)?)
+    }
+
+    /// Records the completed baseline scan fingerprint.
+    pub(crate) fn set_scan_marker(&self, fingerprint: &str) -> Result<(), UnfError> {
+        db::meta::set_meta(&self.conn, db::meta::SCAN_MARKER, fingerprint)?;
+        Ok(())
+    }
+
     /// Records one path from a baseline scan through the capture pipeline.
     ///
     /// Uses `Create` when the path has no history or its latest snapshot is a
     /// `Delete`; otherwise uses `Modify`. Returns `Ok(None)` for unchanged or
     /// binary paths and for paths that vanished or became directories.
-    #[allow(dead_code)] // Wired into the daemon scan loop by BS-03.
     pub(crate) fn capture_scan_path(&self, file_path: &str) -> Result<Option<Snapshot>, UnfError> {
         let timestamp = Utc::now();
         let event_type = scan_event_type(&self.conn, file_path, timestamp)?;
@@ -601,6 +611,28 @@ mod tests {
                 .load_content(&scan_link.content_hash)
                 .expect("content"),
             b"target.md"
+        );
+    }
+
+    #[test]
+    fn scan_marker_round_trips_through_meta_table() {
+        let (_project, _storage, engine) = setup();
+        assert_eq!(engine.scan_marker().expect("read marker"), None);
+
+        engine
+            .set_scan_marker("v1:force=0:dirs=")
+            .expect("write marker");
+        assert_eq!(
+            engine.scan_marker().expect("read marker"),
+            Some("v1:force=0:dirs=".to_string())
+        );
+
+        engine
+            .set_scan_marker("v1:force=1:dirs=6:target;")
+            .expect("replace marker");
+        assert_eq!(
+            engine.scan_marker().expect("read marker"),
+            Some("v1:force=1:dirs=6:target;".to_string())
         );
     }
 

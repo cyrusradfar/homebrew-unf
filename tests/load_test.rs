@@ -15,7 +15,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 mod common;
-use common::{isolated_cmd, IsolatedDaemonGuard};
+use common::{isolated_cmd, resolve_storage_dir_isolated, IsolatedDaemonGuard};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -27,7 +27,14 @@ fn watch_project(unf_home: &Path, path: &Path) {
         .arg("watch")
         .assert()
         .success();
-    thread::sleep(Duration::from_millis(200));
+    // Wait for the daemon's baseline scan to complete before the test writes
+    // its burst, so every snapshot below is event-created as intended.
+    let sidecar = resolve_storage_dir_isolated(unf_home, path).join("last_snapshot_time");
+    assert!(
+        poll_until(10_000, 50, || sidecar.exists()),
+        "baseline scan did not complete for {}",
+        path.display()
+    );
 }
 
 /// Poll `check` every `interval_ms` until it returns `true` or `timeout_ms` elapses.
@@ -367,12 +374,24 @@ fn load_multi_worktree_concurrent_bursts() {
         let snaps = get_snapshot_count(uh, wt_ref);
         assert!(ok, "{name}: Expected >= 10 snapshots, got {snaps}");
 
-        // Verify correct file prefixes (no cross-contamination)
+        // Verify correct file prefixes (no cross-contamination). The
+        // committed README.md is recorded by the baseline scan, so allow it
+        // as the one known non-burst file per worktree.
         let files = get_log_files(uh, wt_ref);
         for f in &files {
+            if f == "README.md" {
+                continue;
+            }
             assert!(
                 f.starts_with(name),
                 "{name}: Found unexpected file {f} — possible cross-contamination"
+            );
+        }
+        for i in 0..20 {
+            let expected = format!("{name}_{i:04}.txt");
+            assert!(
+                files.contains(&expected),
+                "{name}: missing burst file {expected}"
             );
         }
     }

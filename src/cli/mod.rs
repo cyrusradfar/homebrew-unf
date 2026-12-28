@@ -27,6 +27,7 @@ pub mod stop;
 mod time;
 pub mod unwatch;
 pub mod watch;
+mod watch_output;
 
 // Re-exported so every call site stays `cli::parse_time_spec` and
 // `cli::format_local_time`.
