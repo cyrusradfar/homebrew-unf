@@ -1,12 +1,10 @@
 //! Storage engine for the UNFUDGED flight recorder.
 //!
-//! This module contains the core storage subsystems:
-//! - Content-Addressable Store (CAS) for immutable object storage
-//! - SQLite metadata layer for snapshot tracking
-//! - Engine facade that coordinates CAS + DB operations
+//! Core subsystems: CAS for immutable objects, SQLite metadata for snapshots,
+//! and the [`Engine`] facade coordinating both.
 //!
-//! The [`Engine`] struct provides a unified interface for all storage operations,
-//! hiding the complexity of coordinating between the CAS layer and SQLite metadata.
+//! [`Engine`] hides the complexity of coordinating the CAS layer and SQLite
+//! metadata with a unified interface for all storage operations.
 
 use std::collections::HashMap;
 use std::fs;
@@ -33,6 +31,7 @@ pub struct PruneStats {
 
 mod capture;
 pub mod cas;
+pub mod codec;
 pub mod db;
 pub mod facts;
 

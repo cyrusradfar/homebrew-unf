@@ -37,6 +37,9 @@ notify = "8"
 # Content hashing
 blake3 = "1"
 
+# Object compression
+zstd = "=0.14.6"
+
 # Database
 rusqlite = { version = "0.32", features = ["bundled"] }
 

@@ -53,8 +53,8 @@ pub enum UnfError {
 
 /// Errors from the content-addressable storage layer.
 ///
-/// Covers I/O failures when reading or writing objects, and
-/// missing-object lookups.
+/// Covers I/O failures when reading or writing objects, missing-object
+/// lookups, and integrity validation failures.
 #[derive(Debug, Error)]
 pub enum CasError {
     /// An I/O error occurred while accessing the object store.
@@ -64,6 +64,10 @@ pub enum CasError {
     /// The requested content hash was not found in the object store.
     #[error("Object not found: {0}")]
     ObjectNotFound(String),
+
+    /// Stored object bytes failed envelope or content-hash validation.
+    #[error("Object integrity failure: {0}")]
+    IntegrityFailure(String),
 }
 
 /// Errors from the SQLite metadata layer.
@@ -168,6 +172,12 @@ mod tests {
     fn cas_object_not_found_message() {
         let err = CasError::ObjectNotFound("deadbeef".to_string());
         assert_eq!(err.to_string(), "Object not found: deadbeef");
+    }
+
+    #[test]
+    fn cas_integrity_failure_message() {
+        let err = CasError::IntegrityFailure("bad magic".to_string());
+        assert_eq!(err.to_string(), "Object integrity failure: bad magic");
     }
 
     #[test]
