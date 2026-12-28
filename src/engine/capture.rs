@@ -1,16 +1,18 @@
 //! Snapshot capture helpers for regular files and symlinks.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 
 use crate::error::{CasError, UnfError};
-use crate::types::{ContentHash, FileKind, Snapshot};
+use crate::types::{ContentHash, EventType, FileKind, Snapshot};
 
 use super::cas;
 use super::db;
+use super::Engine;
 
 /// Data needed to insert one snapshot row.
 pub(super) struct SnapshotData {
@@ -70,6 +72,81 @@ pub(super) fn prepare_create_or_modify(
         file_kind: captured.file_kind,
         file_mode: captured.file_mode,
     }))
+}
+
+impl Engine {
+    /// Records one path from a baseline scan through the capture pipeline.
+    ///
+    /// Uses `Create` when the path has no history or its latest snapshot is a
+    /// `Delete`; otherwise uses `Modify`. Returns `Ok(None)` for unchanged or
+    /// binary paths and for paths that vanished or became directories.
+    #[allow(dead_code)] // Wired into the daemon scan loop by BS-03.
+    pub(crate) fn capture_scan_path(&self, file_path: &str) -> Result<Option<Snapshot>, UnfError> {
+        let timestamp = Utc::now();
+        let event_type = scan_event_type(&self.conn, file_path, timestamp)?;
+        let data = match prepare_create_or_modify(
+            &self.conn,
+            &self.project_root,
+            &self.objects_path,
+            file_path,
+            timestamp,
+        ) {
+            Ok(Some(data)) => data,
+            Ok(None) => return Ok(None),
+            Err(err) if is_skipped_path_error(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+
+        let id = db::insert_snapshot_with_meta(
+            &self.conn,
+            file_path,
+            &data.content_hash,
+            data.size_bytes,
+            timestamp,
+            &event_type,
+            data.line_count,
+            data.lines_added,
+            data.lines_removed,
+            &data.file_kind,
+            data.file_mode,
+        )?;
+
+        Ok(Some(Snapshot {
+            id,
+            file_path: file_path.to_string(),
+            content_hash: data.content_hash,
+            size_bytes: data.size_bytes,
+            timestamp,
+            event_type,
+            line_count: data.line_count,
+            lines_added: data.lines_added,
+            lines_removed: data.lines_removed,
+            file_kind: data.file_kind,
+            file_mode: data.file_mode,
+        }))
+    }
+}
+
+fn scan_event_type(
+    conn: &Connection,
+    file_path: &str,
+    timestamp: DateTime<Utc>,
+) -> Result<EventType, UnfError> {
+    let previous = db::get_latest_snapshot_at(conn, file_path, timestamp)?;
+    Ok(match previous {
+        Some(prev) if prev.event_type != EventType::Delete => EventType::Modify,
+        _ => EventType::Create,
+    })
+}
+
+fn is_skipped_path_error(err: &UnfError) -> bool {
+    let UnfError::Cas(CasError::Io(io_err)) = err else {
+        return false;
+    };
+    matches!(
+        io_err.kind(),
+        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::IsADirectory
+    )
 }
 
 fn capture_file(project_root: &Path, file_path: &str) -> Result<Option<CapturedContent>, UnfError> {
@@ -261,5 +338,308 @@ mod tests {
             engine.get_file_history("link.md").expect("history").len(),
             2
         );
+    }
+
+    fn object_names(storage: &TempDir) -> Vec<String> {
+        cas::list_all_objects(&storage.path().join("objects")).expect("list objects")
+    }
+
+    fn pause() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    #[test]
+    fn scan_new_file_inserts_create() {
+        let (project, storage, engine) = setup();
+        fs::write(project.path().join("notes.txt"), "alpha\nbeta\n").expect("write");
+
+        let snap = engine
+            .capture_scan_path("notes.txt")
+            .expect("scan")
+            .expect("snapshot");
+        assert_eq!(snap.event_type, EventType::Create);
+        assert_eq!(snap.file_path, "notes.txt");
+        assert_eq!(snap.file_kind, FileKind::File);
+        assert_eq!(snap.line_count, 2);
+        assert_eq!(snap.lines_added, 2);
+        assert_eq!(snap.lines_removed, 0);
+        assert_eq!(engine.get_snapshot_count().expect("count"), 1);
+        assert_eq!(object_names(&storage).len(), 1);
+    }
+
+    #[test]
+    fn scan_changed_file_inserts_modify_with_diff_stats() {
+        let (project, _storage, engine) = setup();
+        let path = project.path().join("modify.txt");
+        fs::write(&path, "line1\nline2\nline3\n").expect("write");
+        engine
+            .capture_scan_path("modify.txt")
+            .expect("scan")
+            .expect("snapshot");
+        pause();
+        fs::write(&path, "line1\nline3\nnewline1\nnewline2\n").expect("write");
+
+        let snap = engine
+            .capture_scan_path("modify.txt")
+            .expect("scan")
+            .expect("snapshot");
+        assert_eq!(snap.event_type, EventType::Modify);
+        assert_eq!(snap.line_count, 4);
+        assert_eq!(snap.lines_added, 2);
+        assert_eq!(snap.lines_removed, 1);
+        assert_eq!(
+            engine
+                .get_file_history("modify.txt")
+                .expect("history")
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn scan_unchanged_file_writes_no_row_or_object() {
+        let (project, storage, engine) = setup();
+        fs::write(project.path().join("same.txt"), "same\n").expect("write");
+        engine
+            .capture_scan_path("same.txt")
+            .expect("scan")
+            .expect("snapshot");
+        let objects_before = object_names(&storage);
+        let size_before = engine.get_store_size().expect("size");
+
+        let second = engine.capture_scan_path("same.txt").expect("scan");
+        assert!(second.is_none());
+        assert_eq!(engine.get_snapshot_count().expect("count"), 1);
+        assert_eq!(object_names(&storage), objects_before);
+        assert_eq!(engine.get_store_size().expect("size"), size_before);
+    }
+
+    #[test]
+    fn scan_permission_only_change_creates_snapshot() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (project, _storage, engine) = setup();
+        let path = project.path().join("run.sh");
+        fs::write(&path, "#!/bin/sh\n").expect("write");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod");
+        engine
+            .capture_scan_path("run.sh")
+            .expect("scan")
+            .expect("snapshot");
+        pause();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let snap = engine
+            .capture_scan_path("run.sh")
+            .expect("scan")
+            .expect("snapshot");
+        assert_eq!(snap.event_type, EventType::Modify);
+        assert_eq!(snap.file_mode, Some(0o755));
+        assert_eq!(snap.lines_added, 0);
+        assert_eq!(snap.lines_removed, 0);
+        assert_eq!(engine.get_file_history("run.sh").expect("history").len(), 2);
+    }
+
+    #[test]
+    fn scan_symlink_retarget_creates_snapshot() {
+        let (project, _storage, engine) = setup();
+        fs::write(project.path().join("a.md"), "a\n").expect("write");
+        fs::write(project.path().join("b.md"), "b\n").expect("write");
+        let link = project.path().join("link.md");
+        std::os::unix::fs::symlink("a.md", &link).expect("symlink");
+
+        let first = engine
+            .capture_scan_path("link.md")
+            .expect("scan")
+            .expect("snapshot");
+        assert_eq!(first.event_type, EventType::Create);
+        assert_eq!(first.file_kind, FileKind::Symlink);
+        assert_eq!(first.file_mode, None);
+        assert_eq!(
+            engine.load_content(&first.content_hash).expect("content"),
+            b"a.md"
+        );
+
+        pause();
+        fs::remove_file(&link).expect("remove");
+        std::os::unix::fs::symlink("b.md", &link).expect("symlink");
+        let second = engine
+            .capture_scan_path("link.md")
+            .expect("scan")
+            .expect("snapshot");
+        assert_eq!(second.event_type, EventType::Modify);
+        assert_eq!(second.content_hash, cas::hash_content(b"b.md"));
+        assert_eq!(
+            engine.load_content(&second.content_hash).expect("content"),
+            b"b.md"
+        );
+        assert_eq!(
+            engine.get_file_history("link.md").expect("history").len(),
+            2
+        );
+    }
+
+    #[test]
+    fn scan_recreate_after_delete_inserts_create() {
+        let (project, _storage, engine) = setup();
+        let path = project.path().join("again.txt");
+        fs::write(&path, "v1\n").expect("write");
+        engine
+            .capture_scan_path("again.txt")
+            .expect("scan")
+            .expect("snapshot");
+        fs::remove_file(&path).expect("remove");
+        pause();
+        engine
+            .create_snapshot("again.txt", EventType::Delete)
+            .expect("delete")
+            .expect("snapshot");
+        pause();
+        fs::write(&path, "v2\n").expect("write");
+
+        let snap = engine
+            .capture_scan_path("again.txt")
+            .expect("scan")
+            .expect("snapshot");
+        assert_eq!(snap.event_type, EventType::Create);
+        let history = engine.get_file_history("again.txt").expect("history");
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].event_type, EventType::Create);
+    }
+
+    #[test]
+    fn scan_binary_file_is_skipped() {
+        let (project, storage, engine) = setup();
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        fs::write(project.path().join("image.png"), png).expect("write");
+
+        let result = engine.capture_scan_path("image.png").expect("scan");
+        assert!(result.is_none());
+        assert_eq!(engine.get_snapshot_count().expect("count"), 0);
+        assert!(object_names(&storage).is_empty());
+    }
+
+    #[test]
+    fn scan_vanished_or_directory_path_skips_without_delete_row() {
+        let (project, _storage, engine) = setup();
+        fs::create_dir(project.path().join("folder")).expect("dir");
+
+        assert!(engine
+            .capture_scan_path("folder")
+            .expect("scan dir")
+            .is_none());
+        assert!(engine
+            .capture_scan_path("missing.txt")
+            .expect("scan missing")
+            .is_none());
+
+        let path = project.path().join("gone.txt");
+        fs::write(&path, "content\n").expect("write");
+        engine
+            .capture_scan_path("gone.txt")
+            .expect("scan")
+            .expect("snapshot");
+        fs::remove_file(&path).expect("remove");
+        assert!(engine
+            .capture_scan_path("gone.txt")
+            .expect("scan gone")
+            .is_none());
+
+        let history = engine.get_file_history("gone.txt").expect("history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].event_type, EventType::Create);
+        assert_eq!(engine.get_snapshot_count().expect("count"), 1);
+    }
+
+    #[test]
+    fn scan_symlink_and_modes_match_live_capture() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (project, _storage, engine) = setup();
+        fs::write(project.path().join("live.sh"), "#!/bin/sh\necho hi\n").expect("write");
+        fs::write(project.path().join("scan.sh"), "#!/bin/sh\necho hi\n").expect("write");
+        fs::set_permissions(
+            project.path().join("live.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .expect("chmod");
+        fs::set_permissions(
+            project.path().join("scan.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .expect("chmod");
+        fs::write(project.path().join("target.md"), "target\n").expect("write");
+        std::os::unix::fs::symlink("target.md", project.path().join("live.link")).expect("symlink");
+        std::os::unix::fs::symlink("target.md", project.path().join("scan.link")).expect("symlink");
+
+        let live_file = engine
+            .create_snapshot("live.sh", EventType::Create)
+            .expect("live")
+            .expect("snapshot");
+        let scan_file = engine
+            .capture_scan_path("scan.sh")
+            .expect("scan")
+            .expect("snapshot");
+        assert_eq!(scan_file.file_kind, live_file.file_kind);
+        assert_eq!(scan_file.file_mode, live_file.file_mode);
+        assert_eq!(scan_file.content_hash, live_file.content_hash);
+        assert_eq!(scan_file.file_mode, Some(0o755));
+
+        let live_link = engine
+            .create_snapshot("live.link", EventType::Create)
+            .expect("live")
+            .expect("snapshot");
+        let scan_link = engine
+            .capture_scan_path("scan.link")
+            .expect("scan")
+            .expect("snapshot");
+        assert_eq!(scan_link.file_kind, live_link.file_kind);
+        assert_eq!(scan_link.file_mode, live_link.file_mode);
+        assert_eq!(scan_link.content_hash, live_link.content_hash);
+        assert_eq!(
+            engine
+                .load_content(&scan_link.content_hash)
+                .expect("content"),
+            b"target.md"
+        );
+    }
+
+    #[test]
+    fn repeated_scan_over_unchanged_tree_adds_zero_rows_or_objects() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (project, storage, engine) = setup();
+        fs::write(project.path().join("a.txt"), "shared\n").expect("write");
+        fs::write(project.path().join("b.txt"), "shared\n").expect("write");
+        fs::write(project.path().join("run.sh"), "#!/bin/sh\n").expect("write");
+        fs::set_permissions(
+            project.path().join("run.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .expect("chmod");
+        std::os::unix::fs::symlink("a.txt", project.path().join("link.md")).expect("symlink");
+
+        let paths = ["a.txt", "b.txt", "run.sh", "link.md"];
+        for path in paths {
+            assert!(
+                engine.capture_scan_path(path).expect("scan").is_some(),
+                "{path} should capture"
+            );
+        }
+        let rows = engine.get_snapshot_count().expect("count");
+        assert_eq!(rows, paths.len() as u64);
+        let objects = object_names(&storage);
+        let store_size = engine.get_store_size().expect("size");
+        assert_eq!(objects.len(), 3, "identical content is stored once");
+
+        for path in paths {
+            assert!(
+                engine.capture_scan_path(path).expect("rescan").is_none(),
+                "{path} should be unchanged"
+            );
+        }
+        assert_eq!(engine.get_snapshot_count().expect("count"), rows);
+        assert_eq!(object_names(&storage), objects);
+        assert_eq!(engine.get_store_size().expect("size"), store_size);
     }
 }
