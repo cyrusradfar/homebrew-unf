@@ -35,6 +35,10 @@ test-e2e-mac-cli:
 # E2E smoke tests on both platforms
 test-e2e: test-e2e-linux test-e2e-mac
 
+# E2E undo regression cases from agent-undo-test (Docker, build from source)
+test-e2e-undo-linux-dev *ARGS:
+    tests/e2e/run-undo-linux.sh {{ARGS}}
+
 # E2E with staging formula
 test-e2e-staging:
     tests/e2e/run-linux.sh --staging
