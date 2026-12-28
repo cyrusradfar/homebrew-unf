@@ -319,32 +319,6 @@ pub fn get_all_snapshot_timestamps(
     Ok(results)
 }
 
-/// Counts snapshots with timestamps strictly before the cutoff.
-///
-/// This is used for dry-run preview of pruning operations.
-///
-/// # Arguments
-/// * `conn` - SQLite connection
-/// * `cutoff` - UTC timestamp (exclusive upper bound)
-///
-/// # Returns
-/// The number of snapshots with timestamp < cutoff.
-///
-/// # Errors
-/// Returns `DbError::Sqlite` if the query fails.
-pub fn count_snapshots_before(
-    conn: &Connection,
-    cutoff: DateTime<chrono::Utc>,
-) -> Result<u64, DbError> {
-    let cutoff_str = cutoff.to_rfc3339();
-    let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM snapshots WHERE timestamp < ?1",
-        params![cutoff_str],
-        |row| row.get(0),
-    )?;
-    Ok(count as u64)
-}
-
 /// Returns the set of all content hashes still referenced by at least one snapshot.
 ///
 /// This is used after deletion to determine which CAS objects can be safely

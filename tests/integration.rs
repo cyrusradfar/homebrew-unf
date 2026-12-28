@@ -13,6 +13,8 @@ use tempfile::TempDir;
 
 mod common;
 use common::{isolated_cmd, resolve_storage_dir_isolated, unf_cmd, IsolatedDaemonGuard};
+use unfudged::engine::Engine;
+use unfudged::types::EventType;
 
 #[test]
 fn watch_creates_storage_directory() {
@@ -1149,19 +1151,23 @@ fn snapshot_count(unf_home: &std::path::Path, project: &std::path::Path) -> u64 
 /// across 14 real projects were gone, with no undo and no trash directory.
 ///
 /// `assert_cmd` never allocates a TTY, so this reproduces that exact shape:
-/// no terminal, no `--yes`, and a cutoff far enough in the future that a real
-/// prune would take every snapshot the project has — which makes it
-/// catastrophic, the one thing the gate stops. The run must fail, and the
-/// count must come back identical. The second half re-runs the same cutoff
-/// with `--yes` to prove the guard is what saved them, not a harmless cutoff.
+/// no terminal, no `--yes`, and a file created and then deleted before a
+/// far-future cutoff. Only the old delete remains on record, so a real prune
+/// would take every snapshot the project has — which makes it catastrophic,
+/// the one thing the gate stops. A current file would keep its newest anchor;
+/// the recorded delete is what makes the project genuinely emptyable. The run
+/// must fail, and the count must come back identical. The second half re-runs
+/// the same cutoff with `--yes` to prove the guard is what saved them, not a
+/// harmless cutoff.
 ///
 /// Its companion is `prune_all_projects_without_yes_still_trims_old_snapshots`,
 /// which proves the same unattended command still works when it is not
 /// catastrophic.
 #[test]
 fn prune_all_projects_without_yes_leaves_snapshots_intact() {
-    // A cutoff in the far future means "delete everything on record", which is
-    // what makes this prune catastrophic rather than routine.
+    // A cutoff in the far future means "delete everything on record". The
+    // recorded delete of a now-absent file is old delete history, so both the
+    // delete row and its anchor expire, making this genuinely catastrophic.
     const DELETE_EVERYTHING: &str = "2099-01-01T00:00:00Z";
 
     let temp = TempDir::new().expect("Failed to create temp dir");
@@ -1175,12 +1181,28 @@ fn prune_all_projects_without_yes_leaves_snapshots_intact() {
         .success();
     thread::sleep(Duration::from_secs(2));
 
-    fs::write(temp.path().join("irreplaceable.txt"), b"no other copy")
-        .expect("Failed to write file");
+    let file = temp.path().join("irreplaceable.txt");
+    fs::write(&file, b"no other copy").expect("Failed to write file");
     thread::sleep(Duration::from_secs(4));
+    fs::remove_file(&file).expect("Failed to delete file");
+
+    // Record the delete through the engine's capture path. FSEvents can follow
+    // a remove with trailing modify events that the debouncer coalesces, so this
+    // deterministic setup makes the old-delete history the gate must protect.
+    let storage_dir = resolve_storage_dir_isolated(unf_home.path(), temp.path());
+    let engine = Engine::open(temp.path(), &storage_dir).expect("open engine");
+    let deleted = engine
+        .create_snapshot("irreplaceable.txt", EventType::Delete)
+        .expect("record delete")
+        .expect("delete snapshot recorded");
+    assert_eq!(deleted.event_type, EventType::Delete);
+    drop(engine);
 
     let before = snapshot_count(unf_home.path(), temp.path());
-    assert!(before > 0, "this test needs real snapshots to protect");
+    assert!(
+        before >= 2,
+        "this test needs a create and delete snapshot to protect"
+    );
 
     let refused = isolated_cmd(unf_home.path())
         .current_dir(temp.path())
@@ -1237,9 +1259,10 @@ fn prune_all_projects_without_yes_leaves_snapshots_intact() {
         .assert()
         .success();
 
-    assert!(
-        snapshot_count(unf_home.path(), temp.path()) < before,
-        "--yes must still prune; otherwise the refusal guarded nothing"
+    assert_eq!(
+        snapshot_count(unf_home.path(), temp.path()),
+        0,
+        "--yes must still prune the old delete and anchor; otherwise the refusal guarded nothing"
     );
 }
 
@@ -1250,9 +1273,9 @@ fn prune_all_projects_without_yes_leaves_snapshots_intact() {
 /// project with history. It must run unattended and it must actually delete,
 /// exactly as it did before the gate existed.
 ///
-/// The cutoff is taken between two rounds of edits, so the first round is older
-/// than it and the second is newer. That makes the prune genuinely
-/// non-catastrophic — snapshots go, but none of the project's history goes.
+/// The aged file has two versions before the cutoff and a second file is
+/// written after it. The prune is genuinely non-catastrophic: the older
+/// version is trimmed, but every current file keeps its newest anchor.
 #[test]
 fn prune_all_projects_without_yes_still_trims_old_snapshots() {
     let temp = TempDir::new().expect("Failed to create temp dir");
@@ -1266,24 +1289,29 @@ fn prune_all_projects_without_yes_still_trims_old_snapshots() {
         .success();
     thread::sleep(Duration::from_secs(2));
 
-    fs::write(temp.path().join("aged-out.txt"), b"first round").expect("Failed to write file");
+    let aged = temp.path().join("aged-out.txt");
+    fs::write(&aged, b"first round").expect("Failed to write file");
+    thread::sleep(Duration::from_secs(4));
+    fs::write(&aged, b"second round").expect("Failed to write file");
     thread::sleep(Duration::from_secs(4));
 
     let old_snapshots = snapshot_count(unf_home.path(), temp.path());
-    assert!(old_snapshots > 0, "this test needs snapshots to age out");
+    assert!(
+        old_snapshots >= 2,
+        "two old versions must be recorded before the cutoff"
+    );
 
     // Everything recorded so far is older than this instant; everything after
     // it survives the prune.
     let cutoff = chrono::Utc::now().to_rfc3339();
 
-    fs::write(temp.path().join("still-current.txt"), b"second round")
-        .expect("Failed to write file");
+    fs::write(temp.path().join("still-current.txt"), b"new round").expect("Failed to write file");
     thread::sleep(Duration::from_secs(4));
 
     let before = snapshot_count(unf_home.path(), temp.path());
     assert!(
         before > old_snapshots,
-        "the second round must add snapshots the prune will keep"
+        "the second file must add snapshots the prune will keep"
     );
 
     // No terminal, no --yes: exactly what cron and CI give you.
@@ -1299,7 +1327,7 @@ fn prune_all_projects_without_yes_still_trims_old_snapshots() {
     let remaining = snapshot_count(unf_home.path(), temp.path());
     assert!(
         remaining < before,
-        "an unattended routine prune must still delete the aged-out snapshots \
+        "an unattended routine prune must still trim the older version \
          (before={}, remaining={})",
         before,
         remaining
@@ -1307,6 +1335,21 @@ fn prune_all_projects_without_yes_still_trims_old_snapshots() {
     assert!(
         remaining > 0,
         "a routine prune must leave the project's recent history in place"
+    );
+
+    // The newest anchor of the old file survives with its content.
+    let anchored = isolated_cmd(unf_home.path())
+        .current_dir(temp.path())
+        .arg("cat")
+        .arg("aged-out.txt")
+        .arg("--at")
+        .arg("2099-01-01T00:00:00Z")
+        .assert()
+        .success();
+    assert_eq!(
+        String::from_utf8_lossy(&anchored.get_output().stdout),
+        "second round",
+        "the newest anchor content must survive the routine prune"
     );
 }
 
@@ -1325,12 +1368,17 @@ fn prune_all_projects_dry_run_previews_and_deletes_nothing() {
         .success();
     thread::sleep(Duration::from_secs(2));
 
-    fs::write(temp.path().join("irreplaceable.txt"), b"no other copy")
-        .expect("Failed to write file");
+    let file = temp.path().join("irreplaceable.txt");
+    fs::write(&file, b"first copy").expect("Failed to write file");
+    thread::sleep(Duration::from_secs(4));
+    fs::write(&file, b"second copy").expect("Failed to write file");
     thread::sleep(Duration::from_secs(4));
 
     let before = snapshot_count(unf_home.path(), temp.path());
-    assert!(before > 0, "this test needs real snapshots to protect");
+    assert!(
+        before >= 2,
+        "this test needs an old version and an anchor to preview"
+    );
 
     let preview = isolated_cmd(unf_home.path())
         .current_dir(temp.path())
@@ -1344,8 +1392,14 @@ fn prune_all_projects_dry_run_previews_and_deletes_nothing() {
 
     let stdout = String::from_utf8_lossy(&preview.get_output().stdout);
     assert!(
-        stdout.contains("delete") && stdout.contains("Total:"),
+        stdout.contains("delete  1 snapshots") && stdout.contains("Total:"),
         "the preview must show per-project counts and a total: {}",
+        stdout
+    );
+    assert!(
+        stdout.contains("newest snapshot per current file")
+            && stdout.contains("deleted-file history expires"),
+        "the preview must state the retention rule: {}",
         stdout
     );
     assert!(
@@ -1546,8 +1600,13 @@ fn prune_older_than_offsetless_is_local_not_utc() {
     let _guard = IsolatedDaemonGuard::new(unf_home.path());
     thread::sleep(Duration::from_millis(200));
 
-    // Create exactly one snapshot, timestamped at roughly "now" (UTC).
-    fs::write(temp.path().join("test.txt"), b"content").expect("write file");
+    // Create two versions timestamped at roughly "now" (UTC). The older one is
+    // prunable while the newest anchor stays, so only the correct local reading
+    // reports one removed snapshot.
+    let file = temp.path().join("test.txt");
+    fs::write(&file, b"first").expect("write file");
+    thread::sleep(Duration::from_millis(4000)); // debounce (3s) + buffer
+    fs::write(&file, b"second").expect("write file");
     thread::sleep(Duration::from_millis(4000)); // debounce (3s) + buffer
 
     let mut stop_cmd = isolated_cmd(unf_home.path());
@@ -1609,7 +1668,10 @@ fn prune_dry_run_matches_real_run_count() {
         let _guard = IsolatedDaemonGuard::new(unf_home.path());
         thread::sleep(Duration::from_millis(200));
 
-        fs::write(temp.path().join("a.txt"), b"a").expect("write file");
+        let file = temp.path().join("a.txt");
+        fs::write(&file, b"first").expect("write file");
+        thread::sleep(Duration::from_millis(4000)); // debounce (3s) + buffer
+        fs::write(&file, b"second").expect("write file");
         thread::sleep(Duration::from_millis(4000)); // debounce (3s) + buffer
 
         let mut stop_cmd = isolated_cmd(unf_home.path());
@@ -1619,8 +1681,9 @@ fn prune_dry_run_matches_real_run_count() {
             .assert()
             .success();
 
-        // Cutoff is 1 second ago; the snapshot is several seconds old, so it
-        // is prunable under both dry-run and real-run.
+        // Cutoff is 1 second ago; both versions are several seconds old, so
+        // the older version is prunable (the newest anchor stays) under both
+        // dry-run and real-run.
         let mut dry_cmd = isolated_cmd(unf_home.path());
         let dry_out = dry_cmd
             .current_dir(temp.path())
@@ -1669,7 +1732,10 @@ fn prune_dry_run_matches_real_run_count() {
         let _guard = IsolatedDaemonGuard::new(unf_home.path());
         thread::sleep(Duration::from_millis(200));
 
-        fs::write(temp.path().join("b.txt"), b"b").expect("write file");
+        let file = temp.path().join("b.txt");
+        fs::write(&file, b"first").expect("write file");
+        thread::sleep(Duration::from_millis(4000)); // debounce (3s) + buffer
+        fs::write(&file, b"second").expect("write file");
         thread::sleep(Duration::from_millis(4000)); // debounce (3s) + buffer
 
         let mut stop_cmd = isolated_cmd(unf_home.path());
@@ -1743,7 +1809,10 @@ fn prune_z_and_offset_specs_unaffected() {
     let _guard = IsolatedDaemonGuard::new(unf_home.path());
     thread::sleep(Duration::from_millis(200));
 
-    fs::write(temp.path().join("test.txt"), b"content").expect("write file");
+    let file = temp.path().join("test.txt");
+    fs::write(&file, b"first").expect("write file");
+    thread::sleep(Duration::from_millis(4000)); // debounce (3s) + buffer
+    fs::write(&file, b"second").expect("write file");
     thread::sleep(Duration::from_millis(4000)); // debounce (3s) + buffer
 
     let mut stop_cmd = isolated_cmd(unf_home.path());

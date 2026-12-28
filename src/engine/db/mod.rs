@@ -17,6 +17,7 @@ pub(crate) mod meta;
 mod schema;
 
 // Public submodules (re-exported below)
+pub mod prune;
 pub mod query;
 pub mod types;
 pub mod write;
@@ -26,14 +27,15 @@ pub mod write;
 mod tests;
 
 // Re-export public types and functions for cleaner API
+pub use prune::{count_snapshots_before, delete_snapshots_before};
 pub use query::{
-    count_snapshots_before, get_all_snapshot_timestamps, get_all_tracked_files, get_history_page,
-    get_latest_snapshot_at, get_newest_snapshot_time, get_oldest_snapshot_time,
-    get_previous_snapshot, get_referenced_hashes, get_snapshot_by_id, get_snapshot_count,
-    get_snapshots_for_file, get_snapshots_since, get_tracked_file_count,
+    get_all_snapshot_timestamps, get_all_tracked_files, get_history_page, get_latest_snapshot_at,
+    get_newest_snapshot_time, get_oldest_snapshot_time, get_previous_snapshot,
+    get_referenced_hashes, get_snapshot_by_id, get_snapshot_count, get_snapshots_for_file,
+    get_snapshots_since, get_tracked_file_count,
 };
 pub use types::{HistoryCursor, HistoryScope, QueryBuilder};
-pub use write::{delete_snapshots_before, insert_snapshot, insert_snapshot_with_meta};
+pub use write::{insert_snapshot, insert_snapshot_with_meta};
 
 /// Opens or creates a SQLite database at the given path.
 ///

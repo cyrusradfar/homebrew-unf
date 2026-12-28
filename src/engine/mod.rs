@@ -558,35 +558,23 @@ impl Engine {
 
     /// Prunes old snapshots and garbage-collects unreferenced CAS objects.
     ///
-    /// Three-step pipeline:
-    /// 1. Delete (or count) snapshots older than `cutoff`
-    /// 2. Get the set of all still-referenced content hashes
-    /// 3. GC any CAS objects not in the referenced set
-    ///
-    /// When `dry_run` is true, nothing is deleted — only counts are returned.
-    ///
-    /// # Arguments
-    ///
-    /// * `cutoff` - UTC timestamp (snapshots before this are removed)
-    /// * `dry_run` - If true, count but don't delete
-    ///
-    /// # Returns
-    ///
-    /// Statistics about what was (or would be) removed.
+    /// Keeps the newest non-delete snapshot per current file as an anchor;
+    /// deleted paths expire once their delete is older than `cutoff`. When
+    /// `dry_run` is true, counts are returned without deleting rows or objects.
     ///
     /// # Errors
     ///
     /// Returns `UnfError::Db` if database operations fail, or
     /// `UnfError::Cas` if CAS operations fail.
     pub fn prune(&self, cutoff: DateTime<Utc>, dry_run: bool) -> Result<PruneStats, UnfError> {
-        // Count or delete snapshots depending on dry_run mode
+        // Count or delete using the shared anchor-aware keep predicate.
         let snapshots_removed = if dry_run {
             db::count_snapshots_before(&self.conn, cutoff)?
         } else {
             db::delete_snapshots_before(&self.conn, cutoff)?
         };
 
-        // Get current referenced hashes and garbage-collect unreferenced objects
+        // Get current referenced hashes and garbage-collect unreferenced objects.
         let referenced = db::get_referenced_hashes(&self.conn)?;
         let gc_stats = cas::gc_unreferenced(&self.objects_path, &referenced, dry_run)?;
 
@@ -1139,19 +1127,19 @@ mod tests {
         // Verify we have 3 snapshots
         assert_eq!(engine.get_snapshot_count().unwrap(), 3);
 
-        // Prune snapshots before t2.5 (should remove t1 and t2, keep t3)
-        let cutoff = Utc.with_ymd_and_hms(2025, 1, 1, 11, 30, 0).unwrap();
+        // Cutoff after every version: keep only the newest anchor (t3).
+        let cutoff = Utc.with_ymd_and_hms(2025, 1, 1, 13, 0, 0).unwrap();
         let stats = engine.prune(cutoff, false).expect("Prune should succeed");
 
         assert_eq!(stats.snapshots_removed, 2);
         assert_eq!(engine.get_snapshot_count().unwrap(), 1);
 
-        // Verify t3 snapshot still exists
+        // Verify t3 anchor snapshot still exists
         let history = engine.get_file_history(file_path).expect("Query failed");
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].timestamp, t3);
 
-        // Verify orphaned CAS objects were removed (hash1 and hash2)
+        // Verify old versions were removed but the anchor CAS object survived.
         assert!(!cas::object_exists(&engine.objects_path, &hash1));
         assert!(!cas::object_exists(&engine.objects_path, &hash2));
         assert!(cas::object_exists(&engine.objects_path, &hash3));
@@ -1229,7 +1217,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_gc_removes_orphaned_objects() {
+    fn prune_gc_keeps_anchor_objects_and_removes_only_orphans() {
         use chrono::TimeZone;
 
         let (project, storage) = setup_test_project();
@@ -1240,11 +1228,10 @@ mod tests {
         let full_path1 = project.path().join(file1);
         let full_path2 = project.path().join(file2);
 
-        // Create snapshots for two files at different times
         let t1 = Utc.with_ymd_and_hms(2025, 1, 1, 10, 0, 0).unwrap();
         let t2 = Utc.with_ymd_and_hms(2025, 1, 1, 12, 0, 0).unwrap();
 
-        // File1 at t1 (old)
+        // File1 at t1 (old current file: its snapshot is the anchor)
         fs::write(&full_path1, b"file1 content").expect("Failed to write");
         let content1 = fs::read(&full_path1).expect("Failed to read");
         let hash1 = cas::hash_content(&content1);
@@ -1280,24 +1267,88 @@ mod tests {
         )
         .expect("Failed to insert");
 
-        // Verify both objects exist
-        assert!(cas::object_exists(&engine.objects_path, &hash1));
-        assert!(cas::object_exists(&engine.objects_path, &hash2));
+        // An unreferenced object that is not anchored by any snapshot.
+        let content3 = b"orphaned content";
+        let hash3 = cas::hash_content(content3);
+        cas::store_object(&engine.objects_path, &hash3, content3).expect("Failed to store");
 
-        // Prune snapshots before t1.5 (should remove file1's snapshot)
+        // Prune with a cutoff after file1's old snapshot: the anchor survives.
         let cutoff = Utc.with_ymd_and_hms(2025, 1, 1, 11, 0, 0).unwrap();
         let stats = engine.prune(cutoff, false).expect("Prune should succeed");
 
-        assert_eq!(stats.snapshots_removed, 1);
+        assert_eq!(stats.snapshots_removed, 0);
         assert_eq!(stats.objects_removed, 1);
         assert!(stats.bytes_freed > 0);
+        assert_eq!(engine.get_snapshot_count().unwrap(), 2);
 
-        // Verify only file2's snapshot remains
-        assert_eq!(engine.get_snapshot_count().unwrap(), 1);
-
-        // Verify only hash2 CAS object exists (hash1 was GC'd)
-        assert!(!cas::object_exists(&engine.objects_path, &hash1));
+        // Anchor blobs survive; only the unreferenced blob is GC'd.
+        assert!(cas::object_exists(&engine.objects_path, &hash1));
         assert!(cas::object_exists(&engine.objects_path, &hash2));
+        assert!(!cas::object_exists(&engine.objects_path, &hash3));
+    }
+
+    #[test]
+    fn prune_keeps_recent_delete_anchor_and_removes_expired_delete_blob() {
+        use chrono::TimeZone;
+
+        let (project, storage) = setup_test_project();
+        let engine = Engine::init(project.path(), storage.path()).expect("Init should succeed");
+
+        let file_path = "deleted.txt";
+        let content = b"restorable content";
+        let hash = cas::hash_content(content);
+        cas::store_object(&engine.objects_path, &hash, content).expect("Failed to store");
+
+        let t1 = Utc.with_ymd_and_hms(2025, 1, 1, 10, 0, 0).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2025, 1, 1, 12, 0, 0).unwrap();
+        let recent_cutoff = Utc.with_ymd_and_hms(2025, 1, 1, 11, 0, 0).unwrap();
+        let old_cutoff = Utc.with_ymd_and_hms(2025, 1, 1, 13, 0, 0).unwrap();
+        let deleted_hash = ContentHash(EMPTY_HASH.to_string());
+
+        db::insert_snapshot(
+            &engine.conn,
+            file_path,
+            &hash,
+            content.len() as u64,
+            t1,
+            &EventType::Create,
+            0,
+            0,
+            0,
+        )
+        .expect("Failed to insert create");
+        db::insert_snapshot(
+            &engine.conn,
+            file_path,
+            &deleted_hash,
+            0,
+            t2,
+            &EventType::Delete,
+            0,
+            0,
+            0,
+        )
+        .expect("Failed to insert delete");
+
+        // Delete at/after the cutoff: keep the delete row and its content anchor.
+        let recent = engine
+            .prune(recent_cutoff, false)
+            .expect("Prune should succeed");
+        assert_eq!(recent.snapshots_removed, 0);
+        assert_eq!(recent.objects_removed, 0);
+        assert_eq!(engine.get_file_history(file_path).unwrap().len(), 2);
+        assert!(cas::object_exists(&engine.objects_path, &hash));
+
+        // Once the delete is older than the cutoff, both rows expire and GC
+        // removes the no-longer-anchored content blob.
+        let expired = engine
+            .prune(old_cutoff, false)
+            .expect("Prune should succeed");
+        assert_eq!(expired.snapshots_removed, 2);
+        assert_eq!(expired.objects_removed, 1);
+        assert!(expired.bytes_freed > 0);
+        assert!(engine.get_file_history(file_path).unwrap().is_empty());
+        assert!(!cas::object_exists(&engine.objects_path, &hash));
     }
 
     #[test]

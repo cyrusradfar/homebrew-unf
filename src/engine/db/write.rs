@@ -92,29 +92,3 @@ pub fn insert_snapshot_with_meta(
     let id = conn.last_insert_rowid();
     Ok(SnapshotId(id))
 }
-
-/// Deletes all snapshots with timestamps strictly before the cutoff.
-///
-/// Returns the number of rows deleted. This is the primary operation for
-/// implementing retention policies.
-///
-/// # Arguments
-/// * `conn` - SQLite connection
-/// * `cutoff` - UTC timestamp (exclusive upper bound)
-///
-/// # Returns
-/// The number of snapshot rows deleted.
-///
-/// # Errors
-/// Returns `DbError::Sqlite` if the delete operation fails.
-pub fn delete_snapshots_before(
-    conn: &Connection,
-    cutoff: DateTime<chrono::Utc>,
-) -> Result<u64, DbError> {
-    let cutoff_str = cutoff.to_rfc3339();
-    let deleted = conn.execute(
-        "DELETE FROM snapshots WHERE timestamp < ?1",
-        params![cutoff_str],
-    )?;
-    Ok(deleted as u64)
-}

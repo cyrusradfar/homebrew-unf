@@ -917,7 +917,7 @@ mod all_tests {
     fn count_snapshots_before_empty_db() {
         let conn = open_test_db();
         let cutoff = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 12, 0, 0).unwrap();
-        let count = query::count_snapshots_before(&conn, cutoff).expect("Query should succeed");
+        let count = prune::count_snapshots_before(&conn, cutoff).expect("Query should succeed");
         assert_eq!(count, 0);
     }
 
@@ -925,76 +925,37 @@ mod all_tests {
     fn count_snapshots_before_with_data() {
         let conn = open_test_db();
 
+        let t0 = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 9, 0, 0).unwrap();
         let t1 = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 10, 0, 0).unwrap();
         let t2 = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 11, 0, 0).unwrap();
         let t3 = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 12, 0, 0).unwrap();
         let t4 = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 13, 0, 0).unwrap();
+        let t5 = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 14, 0, 0).unwrap();
 
-        write::insert_snapshot(
-            &conn,
-            "/tmp/a.txt",
-            &ContentHash("hash1".to_string()),
-            100,
-            t1,
-            &EventType::Create,
-            0,
-            0,
-            0,
-        )
-        .unwrap();
+        // a.txt: two old versions; only the newest anchor is kept.
+        insert_prune_row(&conn, "/tmp/a.txt", "a1", EventType::Create, t1);
+        insert_prune_row(&conn, "/tmp/a.txt", "a2", EventType::Modify, t2);
+        // b.txt: delete at the cutoff keeps both the delete and its anchor.
+        insert_prune_row(&conn, "/tmp/b.txt", "b1", EventType::Create, t2);
+        insert_prune_row(&conn, "/tmp/b.txt", "deleted", EventType::Delete, t3);
+        // c.txt: delete before the cutoff expires both rows.
+        insert_prune_row(&conn, "/tmp/c.txt", "c1", EventType::Create, t1);
+        insert_prune_row(&conn, "/tmp/c.txt", "deleted", EventType::Delete, t2);
+        // d.txt: recent snapshot survives.
+        insert_prune_row(&conn, "/tmp/d.txt", "d1", EventType::Create, t4);
 
-        write::insert_snapshot(
-            &conn,
-            "/tmp/b.txt",
-            &ContentHash("hash2".to_string()),
-            200,
-            t2,
-            &EventType::Create,
-            0,
-            0,
-            0,
-        )
-        .unwrap();
+        // Cutoff at t3 expires a1 and both c rows: 3 snapshots.
+        let count = prune::count_snapshots_before(&conn, t3).expect("Query should succeed");
+        assert_eq!(count, 3);
 
-        write::insert_snapshot(
-            &conn,
-            "/tmp/c.txt",
-            &ContentHash("hash3".to_string()),
-            300,
-            t3,
-            &EventType::Create,
-            0,
-            0,
-            0,
-        )
-        .unwrap();
-
-        write::insert_snapshot(
-            &conn,
-            "/tmp/d.txt",
-            &ContentHash("hash4".to_string()),
-            400,
-            t4,
-            &EventType::Create,
-            0,
-            0,
-            0,
-        )
-        .unwrap();
-
-        // Cutoff at t3 should count t1 and t2 (2 snapshots before t3)
-        let count = query::count_snapshots_before(&conn, t3).expect("Query should succeed");
-        assert_eq!(count, 2);
-
-        // Cutoff before all snapshots should return 0
-        let t0 = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 9, 0, 0).unwrap();
-        let count = query::count_snapshots_before(&conn, t0).expect("Query should succeed");
+        // Cutoff before all snapshots keeps every row at or after it.
+        let count = prune::count_snapshots_before(&conn, t0).expect("Query should succeed");
         assert_eq!(count, 0);
 
-        // Cutoff after all snapshots should return all 4
-        let t5 = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 14, 0, 0).unwrap();
-        let count = query::count_snapshots_before(&conn, t5).expect("Query should succeed");
-        assert_eq!(count, 4);
+        // Cutoff after all snapshots keeps each current anchor and expires
+        // both old deletes: a1, both b rows, both c rows = 5.
+        let count = prune::count_snapshots_before(&conn, t5).expect("Query should succeed");
+        assert_eq!(count, 5);
     }
 
     #[test]
@@ -1584,6 +1545,28 @@ mod all_tests {
         assert!(hashes.contains("hash2"));
     }
 
+    /// Inserts a minimal snapshot row for prune tests.
+    fn insert_prune_row(
+        conn: &Connection,
+        file_path: &str,
+        hash: &str,
+        event: EventType,
+        timestamp: chrono::DateTime<chrono::Utc>,
+    ) -> crate::types::SnapshotId {
+        write::insert_snapshot(
+            conn,
+            file_path,
+            &ContentHash(hash.to_string()),
+            1,
+            timestamp,
+            &event,
+            0,
+            0,
+            0,
+        )
+        .expect("insert snapshot")
+    }
+
     #[test]
     fn delete_snapshots_before_removes_old() {
         let conn = open_test_db();
@@ -1593,71 +1576,258 @@ mod all_tests {
         let t3 = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 12, 0, 0).unwrap();
         let t4 = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 13, 0, 0).unwrap();
 
-        write::insert_snapshot(
+        // a.txt: two old versions, keep the newest anchor only.
+        insert_prune_row(&conn, "/tmp/a.txt", "a1", EventType::Create, t1);
+        insert_prune_row(&conn, "/tmp/a.txt", "a2", EventType::Modify, t2);
+        // b.txt: recent delete at the cutoff keeps delete plus anchor.
+        insert_prune_row(&conn, "/tmp/b.txt", "b1", EventType::Create, t2);
+        insert_prune_row(&conn, "/tmp/b.txt", "deleted", EventType::Delete, t3);
+        // c.txt: old delete before the cutoff expires both rows.
+        insert_prune_row(&conn, "/tmp/c.txt", "c1", EventType::Create, t1);
+        insert_prune_row(&conn, "/tmp/c.txt", "deleted", EventType::Delete, t2);
+        // d.txt: recent snapshot survives.
+        insert_prune_row(&conn, "/tmp/d.txt", "d1", EventType::Create, t4);
+
+        let deleted = prune::delete_snapshots_before(&conn, t3).expect("Delete should succeed");
+        assert_eq!(deleted, 3);
+        assert_eq!(query::get_snapshot_count(&conn).unwrap(), 4);
+
+        let a = query::get_snapshots_for_file(&conn, "/tmp/a.txt").unwrap();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].content_hash, ContentHash("a2".to_string()));
+
+        let b = query::get_snapshots_for_file(&conn, "/tmp/b.txt").unwrap();
+        assert_eq!(b.len(), 2);
+        assert!(b.iter().any(|s| s.event_type == EventType::Delete));
+
+        let c = query::get_snapshots_for_file(&conn, "/tmp/c.txt").unwrap();
+        assert!(c.is_empty(), "old deleted path must expire entirely");
+
+        let d = query::get_snapshots_for_file(&conn, "/tmp/d.txt").unwrap();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].timestamp, t4);
+    }
+
+    #[test]
+    fn prune_keeps_anchor_for_current_file_with_only_old_snapshot() {
+        let conn = open_test_db();
+        let t1 = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 10, 0, 0).unwrap();
+        let cutoff = chrono::Utc.with_ymd_and_hms(2025, 1, 16, 10, 0, 0).unwrap();
+
+        insert_prune_row(&conn, "/tmp/current.txt", "v1", EventType::Create, t1);
+
+        assert_eq!(prune::count_snapshots_before(&conn, cutoff).unwrap(), 0);
+        assert_eq!(prune::delete_snapshots_before(&conn, cutoff).unwrap(), 0);
+        let rows = query::get_snapshots_for_file(&conn, "/tmp/current.txt").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].content_hash, ContentHash("v1".to_string()));
+    }
+
+    #[test]
+    fn prune_keeps_only_newest_non_delete_version() {
+        let conn = open_test_db();
+        let t1 = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 10, 0, 0).unwrap();
+        let t2 = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 11, 0, 0).unwrap();
+        let t3 = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 12, 0, 0).unwrap();
+        let cutoff = chrono::Utc.with_ymd_and_hms(2025, 1, 16, 10, 0, 0).unwrap();
+
+        insert_prune_row(&conn, "/tmp/a.txt", "v1", EventType::Create, t1);
+        insert_prune_row(&conn, "/tmp/a.txt", "v2", EventType::Modify, t2);
+        insert_prune_row(&conn, "/tmp/a.txt", "v3", EventType::Modify, t3);
+
+        assert_eq!(prune::count_snapshots_before(&conn, cutoff).unwrap(), 2);
+        assert_eq!(prune::delete_snapshots_before(&conn, cutoff).unwrap(), 2);
+        let rows = query::get_snapshots_for_file(&conn, "/tmp/a.txt").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].content_hash, ContentHash("v3".to_string()));
+        assert_eq!(rows[0].timestamp, t3);
+    }
+
+    #[test]
+    fn prune_keeps_recent_delete_anchor_and_expires_old_delete() {
+        let conn = open_test_db();
+        let t1 = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 10, 0, 0).unwrap();
+        let t2 = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 11, 0, 0).unwrap();
+        let between = chrono::Utc
+            .with_ymd_and_hms(2025, 1, 15, 10, 30, 0)
+            .unwrap();
+        let after = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 12, 0, 0).unwrap();
+
+        insert_prune_row(&conn, "/tmp/deleted.txt", "v1", EventType::Create, t1);
+        insert_prune_row(&conn, "/tmp/deleted.txt", "deleted", EventType::Delete, t2);
+
+        // Delete is at or after the cutoff: keep the delete and its anchor.
+        assert_eq!(prune::count_snapshots_before(&conn, between).unwrap(), 0);
+        assert_eq!(prune::delete_snapshots_before(&conn, between).unwrap(), 0);
+        assert_eq!(
+            query::get_snapshots_for_file(&conn, "/tmp/deleted.txt")
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Once the delete is older than the cutoff, both rows expire.
+        assert_eq!(prune::count_snapshots_before(&conn, after).unwrap(), 2);
+        assert_eq!(prune::delete_snapshots_before(&conn, after).unwrap(), 2);
+        assert!(query::get_snapshots_for_file(&conn, "/tmp/deleted.txt")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn prune_equal_timestamps_rank_by_id_desc() {
+        let conn = open_test_db();
+        let t1 = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 10, 0, 0).unwrap();
+        let cutoff = chrono::Utc.with_ymd_and_hms(2025, 1, 16, 10, 0, 0).unwrap();
+
+        let first = insert_prune_row(&conn, "/tmp/tie.txt", "old", EventType::Create, t1);
+        let second = insert_prune_row(&conn, "/tmp/tie.txt", "new", EventType::Modify, t1);
+        assert!(second.0 > first.0, "insertion order gives higher id");
+
+        assert_eq!(prune::count_snapshots_before(&conn, cutoff).unwrap(), 1);
+        assert_eq!(prune::delete_snapshots_before(&conn, cutoff).unwrap(), 1);
+        let rows = query::get_snapshots_for_file(&conn, "/tmp/tie.txt").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, second);
+        assert_eq!(rows[0].content_hash, ContentHash("new".to_string()));
+    }
+
+    #[test]
+    fn prune_equal_timestamp_delete_is_latest_by_id_desc() {
+        let t1 = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 10, 0, 0).unwrap();
+        let cutoff = chrono::Utc.with_ymd_and_hms(2025, 1, 16, 10, 0, 0).unwrap();
+
+        // Delete inserted last with the same timestamp is the latest row.
+        let conn = open_test_db();
+        insert_prune_row(&conn, "/tmp/tie-delete.txt", "v1", EventType::Create, t1);
+        insert_prune_row(
             &conn,
-            "/tmp/a.txt",
-            &ContentHash("hash1".to_string()),
-            100,
+            "/tmp/tie-delete.txt",
+            "deleted",
+            EventType::Delete,
             t1,
-            &EventType::Create,
-            0,
-            0,
-            0,
-        )
-        .unwrap();
+        );
+        assert_eq!(prune::count_snapshots_before(&conn, cutoff).unwrap(), 2);
+        assert_eq!(prune::delete_snapshots_before(&conn, cutoff).unwrap(), 2);
+        assert_eq!(query::get_snapshot_count(&conn).unwrap(), 0);
 
-        write::insert_snapshot(
+        // A later create with the same timestamp is the latest non-delete
+        // anchor, so the older delete row expires but the anchor survives.
+        let conn = open_test_db();
+        insert_prune_row(
             &conn,
-            "/tmp/b.txt",
-            &ContentHash("hash2".to_string()),
-            200,
-            t2,
-            &EventType::Create,
-            0,
-            0,
-            0,
-        )
-        .unwrap();
+            "/tmp/tie-create.txt",
+            "deleted",
+            EventType::Delete,
+            t1,
+        );
+        insert_prune_row(&conn, "/tmp/tie-create.txt", "v2", EventType::Create, t1);
+        assert_eq!(prune::count_snapshots_before(&conn, cutoff).unwrap(), 1);
+        assert_eq!(prune::delete_snapshots_before(&conn, cutoff).unwrap(), 1);
+        let rows = query::get_snapshots_for_file(&conn, "/tmp/tie-create.txt").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].content_hash, ContentHash("v2".to_string()));
+    }
 
-        write::insert_snapshot(
+    #[test]
+    fn prune_keeps_rows_at_exact_cutoff() {
+        let conn = open_test_db();
+        let t0 = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 9, 0, 0).unwrap();
+        let cutoff = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 10, 0, 0).unwrap();
+        let after = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 11, 0, 0).unwrap();
+        let before = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 9, 30, 0).unwrap();
+
+        // Rows exactly at the cutoff stay.
+        insert_prune_row(&conn, "/tmp/current.txt", "a1", EventType::Create, cutoff);
+        insert_prune_row(&conn, "/tmp/current.txt", "a2", EventType::Modify, after);
+
+        // Delete at the cutoff keeps the delete row and its old anchor.
+        insert_prune_row(&conn, "/tmp/recent-delete.txt", "b1", EventType::Create, t0);
+        insert_prune_row(
             &conn,
-            "/tmp/c.txt",
-            &ContentHash("hash3".to_string()),
-            300,
-            t3,
-            &EventType::Create,
-            0,
-            0,
-            0,
-        )
-        .unwrap();
+            "/tmp/recent-delete.txt",
+            "deleted",
+            EventType::Delete,
+            cutoff,
+        );
 
-        write::insert_snapshot(
+        // Only rows strictly before the cutoff that are not anchors expire.
+        insert_prune_row(&conn, "/tmp/old-delete.txt", "c1", EventType::Create, t0);
+        insert_prune_row(
             &conn,
-            "/tmp/d.txt",
-            &ContentHash("hash4".to_string()),
-            400,
-            t4,
-            &EventType::Create,
-            0,
-            0,
-            0,
-        )
-        .unwrap();
+            "/tmp/old-delete.txt",
+            "deleted",
+            EventType::Delete,
+            before,
+        );
 
-        // Delete snapshots before t3 (should remove t1 and t2)
-        let deleted = write::delete_snapshots_before(&conn, t3).expect("Delete should succeed");
-        assert_eq!(deleted, 2);
+        assert_eq!(prune::count_snapshots_before(&conn, cutoff).unwrap(), 2);
+        assert_eq!(prune::delete_snapshots_before(&conn, cutoff).unwrap(), 2);
+        assert_eq!(
+            query::get_snapshots_for_file(&conn, "/tmp/current.txt")
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            query::get_snapshots_for_file(&conn, "/tmp/recent-delete.txt")
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(query::get_snapshots_for_file(&conn, "/tmp/old-delete.txt")
+            .unwrap()
+            .is_empty());
+    }
 
-        // Verify only t3 and t4 remain
-        let remaining = query::get_snapshot_count(&conn).expect("Query should succeed");
-        assert_eq!(remaining, 2);
+    #[test]
+    fn prune_dry_run_count_matches_delete_and_deletes_nothing() {
+        let conn = open_test_db();
+        let t1 = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 10, 0, 0).unwrap();
+        let t2 = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 11, 0, 0).unwrap();
+        let cutoff = chrono::Utc.with_ymd_and_hms(2025, 1, 16, 10, 0, 0).unwrap();
 
-        // Verify the remaining snapshots are t3 and t4
-        let snapshots = query::get_snapshots_since(&conn, t3).expect("Query should succeed");
-        assert_eq!(snapshots.len(), 2);
-        assert_eq!(snapshots[0].timestamp, t4);
-        assert_eq!(snapshots[1].timestamp, t3);
+        insert_prune_row(&conn, "/tmp/a.txt", "a1", EventType::Create, t1);
+        insert_prune_row(&conn, "/tmp/a.txt", "a2", EventType::Modify, t2);
+        insert_prune_row(&conn, "/tmp/b.txt", "b1", EventType::Create, t1);
+        insert_prune_row(&conn, "/tmp/b.txt", "deleted", EventType::Delete, t2);
+
+        let expected = prune::count_snapshots_before(&conn, cutoff).unwrap();
+        assert_eq!(expected, 3);
+        assert_eq!(
+            query::get_snapshot_count(&conn).unwrap(),
+            4,
+            "counting must not delete rows"
+        );
+
+        let deleted = prune::delete_snapshots_before(&conn, cutoff).unwrap();
+        assert_eq!(deleted, expected);
+        assert_eq!(query::get_snapshot_count(&conn).unwrap(), 1);
+    }
+
+    #[test]
+    fn prune_delete_is_transactional_on_error() {
+        let conn = open_test_db();
+        let t1 = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 10, 0, 0).unwrap();
+        let t2 = chrono::Utc.with_ymd_and_hms(2025, 1, 15, 11, 0, 0).unwrap();
+        let cutoff = chrono::Utc.with_ymd_and_hms(2025, 1, 16, 10, 0, 0).unwrap();
+
+        let first = insert_prune_row(&conn, "/tmp/a.txt", "a1", EventType::Create, t1);
+        insert_prune_row(&conn, "/tmp/a.txt", "a2", EventType::Modify, t2);
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER block_prune_delete BEFORE DELETE ON snapshots
+             WHEN OLD.id = {}
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            first.0
+        ))
+        .expect("create trigger");
+
+        assert!(prune::delete_snapshots_before(&conn, cutoff).is_err());
+        assert_eq!(
+            query::get_snapshot_count(&conn).unwrap(),
+            2,
+            "a failed delete must not remove any rows"
+        );
     }
 
     // -----------------------------------------------------------------------

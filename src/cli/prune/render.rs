@@ -11,6 +11,10 @@ use chrono::{DateTime, Utc};
 use crate::cli::output::{format_number, format_size};
 use crate::engine::PruneStats;
 
+/// Short statement of the prune retention rule shown in human output.
+const RETENTION_RULE: &str = "Keeping the newest snapshot per current file; \
+                              deleted-file history expires after the cutoff.";
+
 /// What a prune did, or would do, to one project.
 ///
 /// The value that crosses from the executor in `cli::prune` to the renderers
@@ -46,15 +50,15 @@ pub fn emptied_projects(projects: &[ProjectPrune]) -> Vec<String> {
         .collect()
 }
 
-/// The window that survives a prune at `cutoff`.
+/// The retained window of snapshots at or after `cutoff`.
 ///
-/// Pure. `delete_snapshots_before` removes `timestamp < cutoff`, so everything
-/// at or after the cutoff survives and the window starts at whichever is
-/// later: the oldest snapshot on record, or the cutoff itself.
+/// Pure. Everything at or after the cutoff survives, so the window starts at
+/// whichever is later: the oldest snapshot on record, or the cutoff itself.
 ///
 /// Returns `None` when the project has no snapshots, or when even its newest
-/// snapshot predates the cutoff — the case where a prune erases the project's
-/// entire recorded history.
+/// snapshot predates the cutoff. Anchors older than the cutoff may still
+/// survive in that case; callers distinguish an emptied project by
+/// `snapshots_kept`.
 pub fn retained_range(
     oldest: Option<DateTime<Utc>>,
     newest: Option<DateTime<Utc>>,
@@ -73,8 +77,9 @@ pub fn retained_range(
 /// the run it previews can be compared line for line.
 pub fn preview(projects: &[ProjectPrune], cutoff: DateTime<Utc>) -> String {
     let mut out = format!(
-        "Pruning snapshots older than {}\n\n",
-        crate::cli::format_local_time(cutoff)
+        "Pruning snapshots older than {}\n{}\n\n",
+        crate::cli::format_local_time(cutoff),
+        RETENTION_RULE
     );
 
     for project in projects {
@@ -115,7 +120,13 @@ fn project_block(project: &ProjectPrune) -> String {
             crate::cli::format_local_time(start),
             crate::cli::format_local_time(end)
         )),
-        None => out.push_str("    keep    nothing: this removes the project's entire history\n\n"),
+        None if project.snapshots_kept == 0 => {
+            out.push_str("    keep    nothing: this removes the project's entire history\n\n")
+        }
+        None => out.push_str(&format!(
+            "    keep    {} snapshots\n\n",
+            format_number(project.snapshots_kept)
+        )),
     }
 
     out
@@ -129,8 +140,9 @@ fn project_block(project: &ProjectPrune) -> String {
 pub fn human_output(dry_run: bool, cutoff: DateTime<Utc>, stats: &PruneStats) -> String {
     let dry_run_prefix = if dry_run { "[dry run] " } else { "" };
     let mut out = format!(
-        "Pruning snapshots older than {}\n",
-        crate::cli::format_local_time(cutoff)
+        "Pruning snapshots older than {}\n{}\n",
+        crate::cli::format_local_time(cutoff),
+        RETENTION_RULE
     );
 
     if stats.snapshots_removed == 0 && stats.objects_removed == 0 {
@@ -171,8 +183,9 @@ pub fn human_output_with_registry(
 ) -> String {
     let dry_run_prefix = if dry_run { "[dry run] " } else { "" };
     let mut out = format!(
-        "Pruning snapshots older than {}\n",
-        crate::cli::format_local_time(cutoff)
+        "Pruning snapshots older than {}\n{}\n",
+        crate::cli::format_local_time(cutoff),
+        RETENTION_RULE
     );
 
     if total_snapshots == 0 && total_objects == 0 && registry_entries == 0 {
@@ -375,7 +388,9 @@ mod tests {
         assert_eq!(range, Some((oldest, at("2026-08-30T00:00:00Z"))));
     }
 
-    /// Nothing survives when even the newest snapshot predates the cutoff.
+    /// The cutoff window is empty when even the newest snapshot predates the
+    /// cutoff. An anchor may still survive below the cutoff; `snapshots_kept`
+    /// tells the preview whether the project was actually emptied.
     #[test]
     fn retained_range_is_none_when_everything_is_older_than_the_cutoff() {
         assert_eq!(
@@ -386,6 +401,45 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn human_output_states_the_retention_rule() {
+        let cutoff = at("2026-08-23T12:00:00Z");
+        let stats = PruneStats {
+            snapshots_removed: 3,
+            objects_removed: 1,
+            bytes_freed: 42,
+        };
+
+        for output in [
+            human_output(true, cutoff, &stats),
+            human_output(false, cutoff, &stats),
+            human_output_with_registry(false, cutoff, 3, 1, 42, 1),
+            preview(&[sample("/p/one", 3, 1, None)], cutoff),
+        ] {
+            assert!(
+                output.contains("newest snapshot per current file"),
+                "{}",
+                output
+            );
+            assert!(
+                output.contains("deleted-file history expires"),
+                "{}",
+                output
+            );
+        }
+    }
+
+    #[test]
+    fn preview_keeps_anchor_project_without_claiming_it_empties() {
+        let cutoff = at("2026-08-23T12:00:00Z");
+        let projects = vec![sample("/p/anchor", 1, 1, None)];
+        let out = preview(&projects, cutoff);
+
+        assert!(out.contains("keep    1 snapshots"), "{}", out);
+        assert!(!out.contains("keep    nothing"), "{}", out);
+        assert!(emptied_projects(&projects).is_empty());
     }
 
     #[test]

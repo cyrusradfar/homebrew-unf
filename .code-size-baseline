@@ -15,8 +15,8 @@ src/cli/status.rs 405 1
 src/cli/stop.rs 181 1
 src/cli/watch.rs 442 1
 src/engine/cas.rs 481 0
-src/engine/db/query.rs 495 0
-src/engine/mod.rs 608 0
+src/engine/db/query.rs 469 0
+src/engine/mod.rs 596 0
 src/main.rs 716 1
 src/process.rs 336 0
 src/sentinel.rs 904 1
