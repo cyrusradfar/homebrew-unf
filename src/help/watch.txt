@@ -7,6 +7,37 @@ Examples:
   unf watch --unignore-dir target      Also record the target directory
   unf watch --unignore-dir .git/hooks  Also record the git hooks
 
+Initial scan:
+  When the daemon starts watching a project, it records the eligible files
+  and symlinks that already exist. The scan runs in the background in small
+  batches, so `unf watch` returns before the scan finishes. Existing files
+  appear in `unf log` as created at scan time.
+
+  The scan uses the same filter rules as live watching:
+    - .gitignore rules, unless --force-watch-gitignore is set
+    - hidden dotfiles are skipped, except .env and .gitignore, unless
+      --force-watch-gitignore is set
+    - the excluded directories below, unless --unignore-dir lifts them
+    - ignored extensions, and binary files by content check
+
+  It records regular files and symlinks, including broken symlinks. It
+  never follows a symlink and never descends through a symlinked directory.
+  It skips directories, sockets, FIFOs, and devices. Unix permission bits
+  are stored with regular files.
+
+  The daemon scans once when a project has no scan marker yet (first watch,
+  upgrade backfill, or a store restored without one) and once when the
+  settings fingerprint changes (--force-watch-gitignore plus the sorted
+  --unignore-dir list). Toggling settings back and forth walks the tree
+  again, but unchanged files add no snapshot row and no stored object.
+  Narrowing settings keeps old history. An interrupted scan retries. A
+  missing or unreadable project root leaves the marker unwritten and the
+  scan retries; unreadable individual entries are skipped.
+
+  Limit: the scan is not offline reconciliation. A restart with unchanged
+  settings does not rescan files changed or deleted while the daemon was
+  off.
+
 --force-watch-gitignore:
   UNF records the files that .gitignore excludes. It also records hidden
   dotfiles. The setting stays on for this project until you turn it off.

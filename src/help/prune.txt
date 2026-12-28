@@ -1,23 +1,46 @@
 By default, prunes snapshots older than 7 days for the current project.
 After deleting snapshots, garbage-collects unreferenced blobs.
 
+Retention rule:
+  Prune keeps newer history. It does not delete every snapshot older than
+  the cutoff. For each file path, it keeps:
+    - every snapshot at or after the cutoff;
+    - the newest non-delete snapshot of a current file (the anchor), even
+      when that snapshot is older than the cutoff;
+    - for a path whose latest snapshot is a delete at or after the cutoff,
+      the delete row plus the newest non-delete snapshot before it, so a
+      restore to before the delete still works.
+
+  Deleted-file history expires after the cutoff. When the latest snapshot
+  for a path is a delete older than the cutoff, the delete row and its
+  anchor are deleted. The newest snapshot per current file is never
+  pruned. Garbage collection removes blobs that no surviving snapshot
+  references and keeps blobs referenced by anchors.
+
+  --dry-run, the --all-projects gate, and a real prune use the same keep
+  set, so the preview count matches the deletion count.
+
 `unf status` reminds you when the registered stores total more than 500 MB,
 or when a project has gone 60 days without a prune. It names
 `unf prune --all-projects --older-than 30d`, because a prune keeps newer
 history.
 
 Pruning cannot be undone. Unlike restore, it writes no safety snapshot and
-there is no trash directory. So a prune that would leave a project with zero
-snapshots — erasing its whole recording — asks first on a terminal, and with
-no terminal it refuses unless you pass --yes, naming the projects at stake.
-Every other prune runs as it always has, terminal or not.
+there is no trash directory. For `unf prune --all-projects`, a prune that
+would leave any project with zero snapshots (erasing its whole recording)
+previews the impact, then asks first on a terminal. With no terminal or
+with --json it refuses unless you pass --yes, naming the projects at stake.
+Every other --all-projects prune that leaves history in every project runs
+unattended, terminal or not. Single-project `unf prune` does not prompt or
+refuse. --dry-run deletes nothing and exits 0. --yes proceeds without
+asking, whatever the impact.
 
 Examples:
   unf prune                          Prune current project (7-day default)
-  unf prune --older-than 30d         Keep only last 30 days
+  unf prune --older-than 30d         Trim history older than 30 days, keep anchors
   unf prune --dry-run                Preview what would be deleted
   unf prune --all-projects --dry-run Preview every registered project
-  unf prune --all-projects           Prune every project
+  unf prune --all-projects           Prune every project that keeps history
   unf prune --all-projects --yes     Confirm even if it empties a project
 
 Time formats: 5m (minutes), 2h (hours), 1d (days),
