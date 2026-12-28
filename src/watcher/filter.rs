@@ -29,12 +29,14 @@
 
 use std::collections::BTreeSet;
 use std::collections::HashSet;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use ignore::gitignore::GitignoreBuilder;
 
 use crate::error::WatcherError;
 use crate::types::WatchSettings;
+
+pub use super::filter_rules::parse_unignore_dir;
 
 /// Directories that are excluded by default, regardless of .gitignore rules.
 ///
@@ -45,7 +47,7 @@ use crate::types::WatchSettings;
 /// whole directory; specific paths inside it can be opted back in via
 /// `.git`-rooted entries in `unignored_dirs` — see `GIT_RECORDABLE_PATHS`
 /// and the position-aware handling in `Filter::should_track`.
-const IGNORED_DIRS: &[&str] = &[
+pub(super) const IGNORED_DIRS: &[&str] = &[
     ".git",
     "node_modules",
     "target",
@@ -64,19 +66,7 @@ const IGNORED_DIRS: &[&str] = &[
 /// can still be recorded, but only via `.git`-rooted entries checked
 /// against `GIT_RECORDABLE_PATHS`; see the position-aware handling at the
 /// top of `Filter::should_track`.
-const PERMANENT_IGNORED_DIR: &str = ".git";
-
-/// Comma-joined `IGNORED_DIRS` entries a user could plausibly un-ignore,
-/// i.e. everything except `PERMANENT_IGNORED_DIR`. Shared by both
-/// `parse_unignore_dir` error branches that list eligible names.
-fn eligible_dirs_list() -> String {
-    IGNORED_DIRS
-        .iter()
-        .filter(|&&dir| dir != PERMANENT_IGNORED_DIR)
-        .copied()
-        .collect::<Vec<_>>()
-        .join(", ")
-}
+pub(super) const PERMANENT_IGNORED_DIR: &str = ".git";
 
 /// `.git`-rooted paths `--unignore-dir` may record, given as the remainder
 /// after the `.git/` root (see [`parse_unignore_dir`]).
@@ -99,195 +89,7 @@ fn eligible_dirs_list() -> String {
 /// - `logs` — the reflog: high churn, no user-authored content.
 /// - `modules` — nested submodule gitdirs; reaches into another
 ///   repository's internals through a path the user never named.
-const GIT_RECORDABLE_PATHS: &[&str] = &["hooks", "config", "info/exclude"];
-
-/// `GIT_RECORDABLE_PATHS` entries rendered as full `.git/`-prefixed paths
-/// and comma-joined, e.g. `".git/hooks, .git/config, .git/info/exclude"`.
-/// Shared by every `parse_unignore_dir` branch that needs to show a user
-/// which `.git` paths work, so the list shown to the user can never drift
-/// from the constant that actually gates them.
-fn git_recordable_paths_list() -> String {
-    GIT_RECORDABLE_PATHS
-        .iter()
-        .map(|path| format!(".git/{path}"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// The specific reason a non-allowlisted `.git` path is unsafe to record,
-/// for the handful of names a reader of issue #5 is most likely to try.
-/// `None` for anything else — `parse_unignore_dir` falls back to a generic
-/// "not on the allowlist" reason in that case, which is still accurate, just
-/// not tailored to a path-specific risk.
-fn git_path_danger_reason(remainder: &str) -> Option<&'static str> {
-    match remainder {
-        "objects" => Some(
-            "it is git's object store — gigabytes in a typical repository, and most loose \
-             objects are compressed binary that would be captured and diffed as text",
-        ),
-        "refs" | "HEAD" | "ORIG_HEAD" | "FETCH_HEAD" | "packed-refs" => {
-            Some("restoring a stale version of it would repoint the repository at the wrong commit")
-        }
-        "index" => Some(
-            "it is a binary file, and a stale index left behind by a restore is a confusing \
-             broken state, not a recoverable one",
-        ),
-        "logs" => Some("it is the reflog — high churn, with no user-authored content"),
-        "modules" => Some(
-            "it holds nested submodule gitdirs, reaching into another repository's internals \
-             through a path you never named",
-        ),
-        _ => None,
-    }
-}
-
-/// Validates a `--unignore-dir NAME` value.
-///
-/// Pure and unit-testable with no clap dependency: it matches clap's
-/// `fn(&str) -> Result<String, String>` value-parser shape, so it can be
-/// used directly as `value_parser = parse_unignore_dir` on the CLI's
-/// `Vec<String>` argument (wired up in UD-07).
-///
-/// Accepts two shapes, checked in this order:
-///
-/// 1. A bare `IGNORED_DIRS` name (`target`, `dist`, ...) — accepted
-///    verbatim, as in 0.20.0.
-/// 2. A `.git`-rooted path whose remainder is on `GIT_RECORDABLE_PATHS`
-///    (`.git/hooks`, `.git/config`, `.git/info/exclude`) — accepted in
-///    `/`-joined normalised form, which strips any trailing slash
-///    (`.git/hooks/` -> `.git/hooks`) and, on input, treats `\` the same as
-///    `/` so a path typed with Windows-style separators still normalises to
-///    the canonical `/`-joined stored form.
-///
-/// Refusal branches, each explaining the reason rather than issuing a bare
-/// rejection:
-///
-/// - An absolute path, or anything containing a `..` component: refused
-///   outright, before any allowlist check. A traversal like
-///   `.git/hooks/../objects` must never get a chance to reach the object
-///   store by hiding behind an allowed-looking prefix.
-/// - Bare `.git`, in any case (`.git`, `.GIT`, `.Git`, ...) with no
-///   remainder: permanently excluded as a whole. This is the single most
-///   likely thing a reader of issue #5 will type, so the message names the
-///   paths that DO work (`.git/hooks`, `.git/config`, ...) rather than
-///   leaving the reader to guess.
-/// - `.git/<not on GIT_RECORDABLE_PATHS>` (`.git/objects`, `.git/refs`,
-///   `.git/index`, `.git/logs`, `.git/modules`, `.git/hooks-evil`, ...):
-///   refused, naming the allowlist. `objects`, `refs`, `index`, `logs`, and
-///   `modules` each get their own specific reason (see
-///   [`git_path_danger_reason`]) since those are the ones people will try.
-///   Matched by path *component*, never by string prefix, so
-///   `.git/hooks-evil` is never mistaken for a prefix of `.git/hooks`.
-/// - A name that differs from an eligible `IGNORED_DIRS` entry only by
-///   case, e.g. `Target`: suggests the lowercase form. `IGNORED_DIRS`
-///   matching in `should_track` is exact and case-sensitive, so `Target`
-///   would otherwise persist as a silent no-op.
-/// - Anything else, e.g. `logs`: not on the hardcoded list at all, so there
-///   is nothing for this flag to lift. Routes to `--force-watch-gitignore`,
-///   the more likely real intent — a name like `logs` is almost certainly
-///   being dropped by `.gitignore`, not by `IGNORED_DIRS`.
-pub fn parse_unignore_dir(name: &str) -> Result<String, String> {
-    // `\` is treated the same as `/` throughout, so a path typed with
-    // Windows-style separators still normalises to the canonical
-    // `/`-joined stored form. `name` (not `normalized`) is what gets
-    // echoed back in error messages, so refusals quote exactly what the
-    // user typed.
-    let normalized = name.replace('\\', "/");
-
-    // Absolute paths are refused before any other analysis: --unignore-dir
-    // values are always relative to the project root, so an absolute path
-    // is never a valid answer regardless of what it points at.
-    if normalized.starts_with('/') || Path::new(&normalized).is_absolute() {
-        return Err(format!(
-            "'{name}' is an absolute path. --unignore-dir takes a bare directory name or a \
-             path rooted at .git, both relative to the project root."
-        ));
-    }
-
-    let components: Vec<Component> = Path::new(&normalized).components().collect();
-
-    // A `..` anywhere refuses the whole value, before it is ever matched
-    // against the allowlist below. A traversal must never get a chance to
-    // reach the object store by riding along behind an allowed-looking
-    // prefix such as `.git/hooks/../objects`.
-    if components.iter().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(format!(
-            "'{name}' contains '..', which is refused outright — a path that can climb out \
-             of its stated location must never be trusted near git's object store."
-        ));
-    }
-
-    let parts: Vec<&str> = components
-        .iter()
-        .filter_map(|c| match c {
-            Component::Normal(s) => s.to_str(),
-            _ => None,
-        })
-        .collect();
-
-    // Shape 2: a `.git`-rooted path. Checked before the bare-name branches
-    // below — ".git/hooks" would otherwise fall through every one of them
-    // and land on the generic "unknown name" message, which is a worse
-    // answer than the specific ones here.
-    if parts.first() == Some(&PERMANENT_IGNORED_DIR) {
-        if parts.len() == 1 {
-            // Bare `.git`, with or without a trailing slash. Name the
-            // paths that DO work; a bare refusal would send the reader
-            // back to guessing.
-            return Err(format!(
-                "'.git' can never be recorded as a whole — it would capture git's object \
-                 store while git rewrites it, and restoring it could corrupt the repository. \
-                 UNF can record specific paths inside it: {}.",
-                git_recordable_paths_list()
-            ));
-        }
-
-        let remainder = parts[1..].join("/");
-        if GIT_RECORDABLE_PATHS.contains(&remainder.as_str()) {
-            return Ok(format!(".git/{remainder}"));
-        }
-
-        let reason = git_path_danger_reason(&remainder)
-            .map(|reason| format!(" — {reason}"))
-            .unwrap_or_default();
-        return Err(format!(
-            "'.git/{remainder}' can never be recorded{reason}. UNF can record: {}.",
-            git_recordable_paths_list()
-        ));
-    }
-
-    // Checked case-insensitively and before the exact-match check below:
-    // `.GIT` / `.Git` are still permanently excluded, and the reason for
-    // refusing them is the same regardless of case, so they get the
-    // refusal message rather than a "did you mean '.git'" suggestion that
-    // would wrongly imply fixing the case helps.
-    if name.eq_ignore_ascii_case(PERMANENT_IGNORED_DIR) {
-        return Err(format!(
-            "{PERMANENT_IGNORED_DIR} can never be recorded. UNF would capture git's object \
-             store while git rewrites it, and restoring it could corrupt the repository. \
-             Eligible directories: {}",
-            eligible_dirs_list()
-        ));
-    }
-
-    if IGNORED_DIRS.contains(&name) {
-        return Ok(name.to_string());
-    }
-
-    let lower = name.to_lowercase();
-    if lower != name && IGNORED_DIRS.contains(&lower.as_str()) {
-        return Err(format!(
-            "unknown directory '{name}'. Did you mean '{lower}'? Names are case-sensitive."
-        ));
-    }
-
-    Err(format!(
-        "'{name}' is not on UNF's excluded list, so there is nothing to un-ignore. UNF \
-         already records it unless .gitignore excludes it — see --force-watch-gitignore. \
-         Eligible directories: {}",
-        eligible_dirs_list()
-    ))
-}
+pub(super) const GIT_RECORDABLE_PATHS: &[&str] = &["hooks", "config", "info/exclude"];
 
 /// Excluded directories, from `IGNORED_DIRS`, that exist as immediate
 /// children of `project_root` and could be opted back into tracking with
@@ -603,10 +405,7 @@ impl Filter {
     /// 4. Hidden files (starting with .) are skipped, except .env and .gitignore
     ///    files (skipped entirely when `settings.force_watch_gitignore` is true)
     pub fn should_track(&self, path: &Path) -> bool {
-        let components: Vec<&str> = path
-            .components()
-            .filter_map(|c| c.as_os_str().to_str())
-            .collect();
+        let components = path_components(path);
 
         // 1. Path components against IGNORED_DIRS, with `.git` classified
         // by position rather than matched as a bare name.
@@ -624,7 +423,7 @@ impl Filter {
         }
 
         // 3. .gitignore rules, where they apply.
-        if git_scope.honors_gitignore() && self.is_gitignored(path) {
+        if git_scope.honors_gitignore() && self.is_gitignored(path, false) {
             return false;
         }
 
@@ -635,6 +434,44 @@ impl Filter {
         }
 
         // Path passes all filters
+        true
+    }
+
+    /// Returns true when directory traversal should descend into `path`.
+    ///
+    /// This is the directory counterpart to [`Filter::should_track`] and uses
+    /// the same cached rules, so a baseline scan prunes exactly what the live
+    /// watcher would ignore:
+    /// - `IGNORED_DIRS` entries are refused unless opted in via
+    ///   `unignored_dirs` (`.git` is handled by the allowlist below, never as
+    ///   a bare un-ignore name).
+    /// - `.git` and its ancestors up to an opted-in allowlisted path
+    ///   (`.git/hooks`, `.git/config`, `.git/info/exclude`) are traversable;
+    ///   everything else under `.git` is refused unconditionally.
+    /// - `.gitignore` directory rules are honored outside `.git`, including
+    ///   ancestor directory patterns and negation semantics.
+    ///
+    /// Hidden directories are not pruned here: `should_track` decides hidden
+    /// status from the file name only, so pruning them would diverge from the
+    /// watcher.
+    pub fn should_enter_dir(&self, path: &Path) -> bool {
+        let components = path_components(path);
+        let git_scope = self.git_scope(&components);
+
+        let is_git_ancestor = git_scope == GitScope::ExcludedGitInternals
+            && self.is_git_allowlist_ancestor(&components);
+        if git_scope == GitScope::ExcludedGitInternals && !is_git_ancestor {
+            return false;
+        }
+        if self.has_ignored_dir_component(&components) {
+            return false;
+        }
+        // Git never applies .gitignore under .git; allowlisted paths and
+        // their ancestors must remain reachable even if a rule matches them.
+        if git_scope == GitScope::OutsideGit && self.is_gitignored(path, true) {
+            return false;
+        }
+
         true
     }
 
@@ -673,20 +510,41 @@ impl Filter {
         };
 
         let remainder = &components[git_idx + 1..];
-        let recordable = GIT_RECORDABLE_PATHS.iter().any(|&allowed_path| {
-            let allowed_parts: Vec<&str> = allowed_path.split('/').collect();
-            remainder.starts_with(allowed_parts.as_slice())
-                && self
-                    .settings
-                    .unignored_dirs
-                    .contains(&format!("{PERMANENT_IGNORED_DIR}/{allowed_path}"))
-        });
-
-        if recordable {
+        if self.git_path_allowed(remainder) {
             GitScope::Recordable
         } else {
             GitScope::ExcludedGitInternals
         }
+    }
+
+    /// True when `remainder` starts with an opted-in allowlisted `.git` path.
+    fn git_path_allowed(&self, remainder: &[&str]) -> bool {
+        GIT_RECORDABLE_PATHS.iter().any(|&allowed_path| {
+            let allowed_parts: Vec<&str> = allowed_path.split('/').collect();
+            remainder.starts_with(allowed_parts.as_slice())
+                && self.git_recordable_enabled(allowed_path)
+        })
+    }
+
+    /// True when this `.git` directory is an ancestor of an opted-in
+    /// allowlisted path, so traversal must descend through it.
+    fn is_git_allowlist_ancestor(&self, components: &[&str]) -> bool {
+        let Some(git_idx) = components.iter().position(|&c| c == PERMANENT_IGNORED_DIR) else {
+            return false;
+        };
+        let remainder = &components[git_idx + 1..];
+        GIT_RECORDABLE_PATHS.iter().any(|&allowed_path| {
+            let allowed_parts: Vec<&str> = allowed_path.split('/').collect();
+            allowed_parts.starts_with(remainder) && self.git_recordable_enabled(allowed_path)
+        })
+    }
+
+    /// True when `allowed_path` (a `GIT_RECORDABLE_PATHS` entry) was opted
+    /// into via its `.git/`-prefixed `unignored_dirs` value.
+    fn git_recordable_enabled(&self, allowed_path: &str) -> bool {
+        self.settings
+            .unignored_dirs
+            .contains(&format!("{PERMANENT_IGNORED_DIR}/{allowed_path}"))
     }
 
     /// Rule 1's by-name half: true when any component is an IGNORED_DIRS
@@ -709,10 +567,14 @@ impl Filter {
     /// through any ignored ancestor — git never descends into an excluded
     /// directory, so a bare `/whtree/currentinstall` must cover nested files.
     ///
+    /// `is_dir` selects directory-mode matching for `path` itself so
+    /// directory-only patterns (e.g. `tmp/`) prune a directory; ancestors
+    /// are always matched in directory mode.
+    ///
     /// Always false when no `.gitignore` is loaded: either
     /// `settings.force_watch_gitignore` is set (the matcher is never
     /// built), or the project has no `.gitignore` file.
-    fn is_gitignored(&self, path: &Path) -> bool {
+    fn is_gitignored(&self, path: &Path, is_dir: bool) -> bool {
         let Some(gitignore) = self.gitignore.as_ref() else {
             return false;
         };
@@ -721,13 +583,22 @@ impl Filter {
         // handles the absolute path itself.
         let check_path = path.strip_prefix(&self.project_root).unwrap_or(path);
 
-        gitignore.matched(check_path, false).is_ignore()
+        gitignore.matched(check_path, is_dir).is_ignore()
             || check_path
                 .ancestors()
                 .skip(1)
                 .filter(|dir| !dir.as_os_str().is_empty())
                 .any(|dir| gitignore.matched(dir, true).is_ignore())
     }
+}
+
+/// Extracts path components as string slices, skipping non-UTF-8 names and
+/// root/prefix components that are not directory names (`RootDir` yields "/",
+/// which never matches an ignored directory name).
+fn path_components(path: &Path) -> Vec<&str> {
+    path.components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect()
 }
 
 /// Rule 2: true when the file extension is in IGNORED_EXTENSIONS
@@ -1764,5 +1635,113 @@ mod tests {
         let result = eligible_unignore_dirs(&missing);
 
         assert!(result.is_empty());
+    }
+
+    // -- should_enter_dir -------------------------------------------------
+
+    #[test]
+    fn should_enter_dir_prunes_ignored_dirs_and_respects_unignore() {
+        let temp = TempDir::new().expect("create temp dir");
+        let filter = Filter::new(temp.path(), settings(false)).expect("create filter");
+
+        assert!(!filter.should_enter_dir(Path::new("node_modules")));
+        assert!(!filter.should_enter_dir(Path::new("a/target/b")));
+        assert!(filter.should_enter_dir(Path::new("src")));
+
+        let unignored =
+            Filter::new(temp.path(), settings_with_unignored(&["target"])).expect("create filter");
+        assert!(unignored.should_enter_dir(Path::new("target")));
+        assert!(!unignored.should_enter_dir(Path::new("target/node_modules")));
+    }
+
+    #[test]
+    fn should_enter_dir_honors_gitignore_directory_rules() {
+        let temp = TempDir::new().expect("create temp dir");
+        fs::write(
+            temp.path().join(".gitignore"),
+            "data/\n*.log\n!important.log\n/nested/cache/\n",
+        )
+        .expect("write .gitignore");
+        let filter = Filter::new(temp.path(), settings(false)).expect("create filter");
+
+        assert!(!filter.should_enter_dir(Path::new("data")));
+        assert!(!filter.should_enter_dir(Path::new("nested/cache")));
+        assert!(!filter.should_enter_dir(&temp.path().join("data")));
+        assert!(!filter.should_enter_dir(Path::new("foo.log")));
+        assert!(filter.should_enter_dir(Path::new("nested")));
+        assert!(filter.should_enter_dir(Path::new("logs")));
+
+        let forced = Filter::new(temp.path(), settings(true)).expect("create filter");
+        assert!(forced.should_enter_dir(Path::new("data")));
+        assert!(forced.should_enter_dir(Path::new("nested/cache")));
+    }
+
+    #[test]
+    fn should_enter_dir_does_not_prune_hidden_directories() {
+        let temp = TempDir::new().expect("create temp dir");
+        let filter = Filter::new(temp.path(), settings(false)).expect("create filter");
+
+        // should_track filters hidden names at the file level only; pruning a
+        // hidden directory here would diverge from the live watcher.
+        assert!(filter.should_enter_dir(Path::new(".hidden_dir")));
+        assert!(filter.should_track(Path::new(".hidden_dir/visible.txt")));
+    }
+
+    #[test]
+    fn should_enter_dir_git_defaults_refuse_all_git_paths() {
+        let temp = TempDir::new().expect("create temp dir");
+        let default = Filter::new(temp.path(), settings(false)).expect("create filter");
+
+        assert!(!default.should_enter_dir(Path::new(".git")));
+        assert!(!default.should_enter_dir(Path::new(".git/hooks")));
+        assert!(!default.should_enter_dir(Path::new(".git/objects")));
+    }
+
+    #[test]
+    fn should_enter_dir_git_hooks_allowlist_traverses_only_ancestors() {
+        let temp = TempDir::new().expect("create temp dir");
+        let hooks = Filter::new(temp.path(), settings_with_unignored(&[".git/hooks"]))
+            .expect("create filter");
+
+        assert!(hooks.should_enter_dir(Path::new(".git")));
+        assert!(hooks.should_enter_dir(Path::new(".git/hooks/nested")));
+        assert!(!hooks.should_enter_dir(Path::new(".git/objects")));
+        assert!(!hooks.should_enter_dir(Path::new(".git/info")));
+        assert!(!hooks.should_enter_dir(Path::new(".git/hooks-evil")));
+        assert!(hooks.should_enter_dir(Path::new("sub/.git/hooks")));
+        assert!(!hooks.should_enter_dir(Path::new("sub/.git/objects")));
+    }
+
+    #[test]
+    fn should_enter_dir_git_info_exclude_traverses_git_and_info() {
+        let temp = TempDir::new().expect("create temp dir");
+        let info = Filter::new(temp.path(), settings_with_unignored(&[".git/info/exclude"]))
+            .expect("create filter");
+
+        assert!(info.should_enter_dir(Path::new(".git")));
+        assert!(info.should_enter_dir(Path::new(".git/info")));
+        assert!(!info.should_enter_dir(Path::new(".git/hooks")));
+        assert!(!info.should_enter_dir(Path::new(".git/refs")));
+    }
+
+    #[test]
+    fn should_enter_dir_bare_git_unignore_grants_nothing() {
+        let temp = TempDir::new().expect("create temp dir");
+        let bare_git =
+            Filter::new(temp.path(), settings_with_unignored(&[".git"])).expect("create filter");
+
+        assert!(!bare_git.should_enter_dir(Path::new(".git")));
+        assert!(!bare_git.should_enter_dir(Path::new(".git/hooks")));
+    }
+
+    #[test]
+    fn should_enter_dir_skips_gitignore_for_allowlisted_git_paths() {
+        let temp = TempDir::new().expect("create temp dir");
+        fs::write(temp.path().join(".gitignore"), ".git/\nhooks/\n").expect("write .gitignore");
+        let filter = Filter::new(temp.path(), settings_with_unignored(&[".git/hooks"]))
+            .expect("create filter");
+
+        assert!(filter.should_enter_dir(Path::new(".git")));
+        assert!(filter.should_enter_dir(Path::new(".git/hooks")));
     }
 }

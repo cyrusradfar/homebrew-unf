@@ -6,7 +6,7 @@
 //! - OS-specific watcher implementations (future)
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::channel;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -16,13 +16,15 @@ use std::time::{Duration, Instant};
 
 use notify::{Config, EventKind, RecommendedWatcher, Watcher};
 
-use crate::engine::Engine;
 use crate::error::{UnfError, WatcherError};
 use crate::types::EventType;
 
 pub mod daemon;
 pub mod debounce;
 pub mod filter;
+mod filter_rules;
+pub mod runner;
+pub mod scan;
 
 /// Maps notify event kinds to our domain EventType.
 ///
@@ -34,50 +36,6 @@ fn map_notify_event(kind: &EventKind) -> Option<EventType> {
         EventKind::Modify(_) => Some(EventType::Modify),
         EventKind::Remove(_) => Some(EventType::Delete),
         _ => None, // Ignore Access, Other events
-    }
-}
-
-/// Writes the current UTC timestamp to the freshness sidecar file.
-///
-/// Called after each non-empty batch flush so the sentinel can verify
-/// that snapshots are actively being recorded without opening SQLite.
-///
-/// Fire-and-forget: errors are silently discarded so a failed write never
-/// interrupts the batch processing path.
-fn update_last_snapshot_time(storage_dir: &std::path::Path) {
-    let path = crate::storage::last_snapshot_time_path(storage_dir);
-    let now = chrono::Utc::now().to_rfc3339();
-    let _ = std::fs::write(&path, now.as_bytes());
-}
-
-/// Processes a batch of debounced events, creating snapshots for each.
-///
-/// Converts absolute paths to relative paths and creates snapshots via the engine.
-/// Skips binary files (returns None) and logs errors but does not crash on individual snapshot failures.
-fn process_batch(
-    batch: Vec<(std::path::PathBuf, EventType)>,
-    engine: &Engine,
-    project_root: &Path,
-) {
-    for (path, event_type) in batch {
-        let rel_path = match path.strip_prefix(project_root) {
-            Ok(p) => p.to_string_lossy().to_string(),
-            Err(_) => {
-                eprintln!("Skipping path outside project root: {:?}", path);
-                continue;
-            }
-        };
-        match engine.create_snapshot(&rel_path, event_type) {
-            Ok(Some(_snapshot)) => {
-                // Successfully created snapshot
-            }
-            Ok(None) => {
-                // Binary file, skipped silently
-            }
-            Err(e) => {
-                eprintln!("Failed to create snapshot for {}: {}", rel_path, e);
-            }
-        }
     }
 }
 
@@ -191,9 +149,9 @@ pub fn run_daemon() -> Result<(), UnfError> {
         for ctx in state.projects.values_mut() {
             if let Some(batch) = ctx.debouncer.drain_if_ready(now) {
                 if !batch.is_empty() {
-                    process_batch(batch, &ctx.engine, &ctx.root);
+                    runner::process_batch(batch, &ctx.engine, &ctx.root);
                     if let Ok(sd) = crate::storage::resolve_storage_dir_canonical(&ctx.root) {
-                        update_last_snapshot_time(&sd);
+                        runner::update_last_snapshot_time(&sd);
                     }
                 }
             }
@@ -208,7 +166,7 @@ fn flush_all_pending(state: &mut daemon::DaemonState) {
     for ctx in state.projects.values_mut() {
         if ctx.debouncer.has_pending() {
             if let Some(batch) = ctx.debouncer.force_drain() {
-                process_batch(batch, &ctx.engine, &ctx.root);
+                runner::process_batch(batch, &ctx.engine, &ctx.root);
             }
         }
     }
@@ -217,22 +175,6 @@ fn flush_all_pending(state: &mut daemon::DaemonState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn update_last_snapshot_time_writes_file() {
-        let dir = tempfile::TempDir::new().expect("create temp dir");
-        update_last_snapshot_time(dir.path());
-
-        let sidecar = crate::storage::last_snapshot_time_path(dir.path());
-        assert!(sidecar.exists(), "sidecar file must exist after write");
-
-        let contents = std::fs::read_to_string(&sidecar).expect("read sidecar");
-        let trimmed = contents.trim();
-        // Must parse as a valid RFC 3339 timestamp
-        trimmed
-            .parse::<chrono::DateTime<chrono::Utc>>()
-            .expect("sidecar content must be a valid RFC 3339 timestamp");
-    }
 
     #[test]
     fn map_notify_event_create() {
