@@ -625,6 +625,28 @@ mod tests {
     }
 
     #[test]
+    fn collect_includes_compressed_objects_in_store_bytes() {
+        let temp = TempDir::new().expect("create temp dir");
+        let _env = EnvGuard::new(temp.path());
+        let root = temp.path().join("projects");
+
+        let project = project_dir(&root, "compressed");
+        let storage_dir = init_store(&project);
+        write_objects(&storage_dir, &[10]);
+        let zst_dir = storage::objects_path(&storage_dir).join("zst/ab");
+        fs::create_dir_all(&zst_dir).expect("create zst prefix");
+        fs::write(zst_dir.join("cdef"), vec![b'z'; 42]).expect("write compressed object");
+
+        let usages = collect(&registry(&[&project]), &project);
+
+        assert_eq!(usages.len(), 1);
+        assert_eq!(
+            usages[0].store_bytes, 52,
+            "store_bytes must include objects/zst"
+        );
+    }
+
+    #[test]
     fn collect_skips_a_missing_storage_dir() {
         let temp = TempDir::new().expect("create temp dir");
         let _env = EnvGuard::new(temp.path());

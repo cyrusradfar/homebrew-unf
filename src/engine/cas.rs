@@ -6,28 +6,32 @@
 //!
 //! ## Storage Layout
 //!
-//! Objects are stored in a two-level directory structure using the first
-//! two hex characters of the hash as a prefix:
+//! New objects are written as compressed envelopes under `objects/zst/`:
 //!
 //! ```text
 //! {store_path}/
 //!   ab/
-//!     cd1234567890...  (remaining hex chars)
-//!   de/
-//!     f0abcdef1234...
+//!     cd1234567890...        (legacy raw, read-only compatibility)
+//!   zst/
+//!     ab/
+//!       cd1234567890...      (new compressed envelopes)
 //! ```
 //!
 //! This follows the SUPER principle: pure hashing functions have no side
 //! effects, while I/O functions explicitly interact with the filesystem.
 
 use std::collections::HashSet;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use blake3;
 
 use crate::error::CasError;
 use crate::types::ContentHash;
+
+#[path = "cas_gc.rs"]
+mod cas_gc;
+#[path = "cas_store.rs"]
+mod cas_store;
 
 /// Computes the BLAKE3 hash of the given data.
 ///
@@ -110,48 +114,7 @@ pub struct GcStats {
     pub bytes_freed: u64,
 }
 
-/// Constructs the filesystem path for an object given its hash.
-///
-/// Uses the first two hex characters as a directory prefix, with the
-/// remaining characters as the filename.
-///
-/// # Arguments
-///
-/// * `store_path` - Root directory of the object store
-/// * `hash` - The content hash
-///
-/// # Returns
-///
-/// The full path where the object should be stored.
-fn object_path(store_path: &Path, hash: &ContentHash) -> PathBuf {
-    let hash_str = &hash.0;
-    let prefix = &hash_str[..2];
-    let suffix = &hash_str[2..];
-    store_path.join(prefix).join(suffix)
-}
-
-/// Constructs the filesystem path for an object given its hash string.
-///
-/// Helper function for GC operations that work with hash strings
-/// instead of ContentHash types.
-///
-/// # Arguments
-///
-/// * `store_path` - Root directory of the object store
-/// * `hash` - The content hash as a string
-///
-/// # Returns
-///
-/// The full path where the object should be stored.
-fn object_path_from_str(store_path: &Path, hash: &str) -> PathBuf {
-    let prefix = &hash[..2];
-    let suffix = &hash[2..];
-    store_path.join(prefix).join(suffix)
-}
-
-/// Checks if an object exists in the store.
-///
-/// This is a non-mutating I/O operation that checks for file existence.
+/// Checks if an object exists in either the compressed or legacy layout.
 ///
 /// # Arguments
 ///
@@ -176,26 +139,19 @@ fn object_path_from_str(store_path: &Path, hash: &str) -> PathBuf {
 /// }
 /// ```
 pub fn object_exists(store_path: &Path, hash: &ContentHash) -> bool {
-    object_path(store_path, hash).exists()
+    cas_store::object_exists(store_path, hash)
 }
 
-/// Stores an object in the CAS.
+/// Stores an object in the CAS using the compressed layout.
 ///
-/// Writes the data to disk at the path determined by the hash. If an object
-/// with the same hash already exists, this is a no-op (content-addressable
-/// deduplication).
-///
-/// Creates the parent directory if it doesn't exist.
+/// Writes the encoded data under `objects/zst/<prefix>/<suffix>`. If the
+/// object already exists in either layout, this is a no-op.
 ///
 /// # Arguments
 ///
 /// * `store_path` - Root directory of the object store
 /// * `hash` - The content hash (should match `hash_content(data)`)
 /// * `data` - The bytes to store
-///
-/// # Returns
-///
-/// `Ok(())` on success, or a `CasError` if I/O fails.
 ///
 /// # Errors
 ///
@@ -213,41 +169,19 @@ pub fn object_exists(store_path: &Path, hash: &ContentHash) -> bool {
 /// store_object(store, &hash, data).expect("Failed to store object");
 /// ```
 pub fn store_object(store_path: &Path, hash: &ContentHash, data: &[u8]) -> Result<(), CasError> {
-    let path = object_path(store_path, hash);
-
-    // Skip if already exists (deduplication)
-    if path.exists() {
-        return Ok(());
-    }
-
-    // Create parent directory if needed
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    // Write object to disk
-    fs::write(&path, data)?;
-
-    Ok(())
+    cas_store::store_object(store_path, hash, data)
 }
 
-/// Loads an object from the CAS.
+/// Loads an object from the CAS, decompressing and verifying it.
 ///
-/// Reads the object identified by the given hash from disk.
-///
-/// # Arguments
-///
-/// * `store_path` - Root directory of the object store
-/// * `hash` - The content hash to load
-///
-/// # Returns
-///
-/// The object's bytes on success, or a `CasError` if the object is not found
-/// or I/O fails.
+/// Checks the compressed layout first. If it is missing, reads the legacy raw
+/// layout and verifies its BLAKE3 hash. Corrupt objects are hard errors and
+/// never fall back to unverified bytes.
 ///
 /// # Errors
 ///
-/// * `CasError::ObjectNotFound` if the object does not exist
+/// * `CasError::ObjectNotFound` if the object does not exist in either layout
+/// * `CasError::IntegrityFailure` if envelope or content-hash verification fails
 /// * `CasError::Io` if reading the file fails
 ///
 /// # Examples
@@ -265,28 +199,14 @@ pub fn store_object(store_path: &Path, hash: &ContentHash, data: &[u8]) -> Resul
 /// assert_eq!(data, &loaded[..]);
 /// ```
 pub fn load_object(store_path: &Path, hash: &ContentHash) -> Result<Vec<u8>, CasError> {
-    let path = object_path(store_path, hash);
-
-    if !path.exists() {
-        return Err(CasError::ObjectNotFound(hash.to_string()));
-    }
-
-    let data = fs::read(&path)?;
-    Ok(data)
+    cas_store::load_object(store_path, hash)
 }
 
-/// Lists all object hashes in the CAS store by walking the objects directory.
+/// Lists all object hashes across both layouts.
 ///
-/// Returns the full hash string (prefix + remainder) for each object.
-/// Returns an empty vec if the store directory does not exist.
-///
-/// # Arguments
-///
-/// * `store_path` - Root directory of the object store
-///
-/// # Returns
-///
-/// A sorted vector of all object hashes found in the store.
+/// Returns the sorted union of full hash strings (prefix + remainder) found
+/// under the compressed and legacy layouts. Returns an empty vec if the store
+/// directory does not exist.
 ///
 /// # Errors
 ///
@@ -303,75 +223,13 @@ pub fn load_object(store_path: &Path, hash: &ContentHash) -> Result<Vec<u8>, Cas
 /// println!("Found {} objects", all_objects.len());
 /// ```
 pub fn list_all_objects(store_path: &Path) -> Result<Vec<String>, CasError> {
-    // Return empty vec if store doesn't exist
-    if !store_path.exists() {
-        return Ok(Vec::new());
-    }
-
-    let mut hashes = Vec::new();
-
-    // Walk the store directory
-    for entry in fs::read_dir(store_path)? {
-        let entry = entry?;
-        let path = entry.path();
-
-        // Skip non-directories
-        if !path.is_dir() {
-            continue;
-        }
-
-        // Get the 2-char prefix from the directory name
-        let prefix = match path.file_name() {
-            Some(name) => match name.to_str() {
-                Some(s) => s,
-                None => continue,
-            },
-            None => continue,
-        };
-
-        // Read files in this prefix directory
-        for file_entry in fs::read_dir(&path)? {
-            let file_entry = file_entry?;
-            let file_path = file_entry.path();
-
-            // Skip directories
-            if file_path.is_dir() {
-                continue;
-            }
-
-            // Get the filename (remainder of hash)
-            let suffix = match file_path.file_name() {
-                Some(name) => match name.to_str() {
-                    Some(s) => s,
-                    None => continue,
-                },
-                None => continue,
-            };
-
-            // Reconstruct full hash: prefix + suffix
-            hashes.push(format!("{}{}", prefix, suffix));
-        }
-    }
-
-    // Sort for deterministic output
-    hashes.sort();
-    Ok(hashes)
+    cas_gc::list_all_objects(store_path)
 }
 
-/// Deletes a single object from the CAS store.
+/// Deletes an object from both layouts.
 ///
-/// Returns the size in bytes of the deleted object.
-/// If the object does not exist, returns 0 (idempotent).
-/// After deletion, removes the parent prefix directory if it's now empty.
-///
-/// # Arguments
-///
-/// * `store_path` - Root directory of the object store
-/// * `hash` - The content hash to delete
-///
-/// # Returns
-///
-/// The size in bytes of the deleted object, or 0 if it didn't exist.
+/// Returns the total size in bytes freed. If the object does not exist,
+/// returns 0 (idempotent). Removes empty prefix directories after deletion.
 ///
 /// # Errors
 ///
@@ -392,44 +250,14 @@ pub fn list_all_objects(store_path: &Path) -> Result<Vec<String>, CasError> {
 /// println!("Freed {} bytes", freed);
 /// ```
 pub fn delete_object(store_path: &Path, hash: &str) -> Result<u64, CasError> {
-    let path = object_path_from_str(store_path, hash);
-
-    // If object doesn't exist, return 0 (idempotent)
-    if !path.exists() {
-        return Ok(0);
-    }
-
-    // Get file size before deletion
-    let metadata = fs::metadata(&path)?;
-    let size = metadata.len();
-
-    // Delete the file
-    fs::remove_file(&path)?;
-
-    // Try to remove parent directory if it's now empty
-    if let Some(parent) = path.parent() {
-        let _ = fs::remove_dir(parent); // Ignore error if not empty
-    }
-
-    Ok(size)
+    cas_gc::delete_object(store_path, hash)
 }
 
 /// Garbage-collects CAS objects not referenced by any snapshot.
 ///
-/// Compares all stored objects against the set of referenced hashes.
-/// Any object whose hash is NOT in `referenced` is deleted.
-///
-/// If `dry_run` is true, counts what would be deleted but doesn't delete.
-///
-/// # Arguments
-///
-/// * `store_path` - Root directory of the object store
-/// * `referenced` - Set of hashes that are still referenced
-/// * `dry_run` - If true, count but don't delete
-///
-/// # Returns
-///
-/// Statistics about the garbage collection operation.
+/// Walks both layouts and deletes every object whose hash is not in
+/// `referenced`. If `dry_run` is true, counts what would be deleted without
+/// deleting it.
 ///
 /// # Errors
 ///
@@ -456,33 +284,49 @@ pub fn gc_unreferenced(
     referenced: &HashSet<String>,
     dry_run: bool,
 ) -> Result<GcStats, CasError> {
-    let all_objects = list_all_objects(store_path)?;
-    let mut stats = GcStats::default();
-
-    for hash in &all_objects {
-        if !referenced.contains(hash) {
-            if dry_run {
-                // Just count the size
-                let path = object_path_from_str(store_path, hash);
-                if let Ok(metadata) = fs::metadata(&path) {
-                    stats.bytes_freed += metadata.len();
-                }
-                stats.objects_removed += 1;
-            } else {
-                let freed = delete_object(store_path, hash)?;
-                stats.bytes_freed += freed;
-                stats.objects_removed += 1;
-            }
-        }
-    }
-
-    Ok(stats)
+    cas_gc::gc_unreferenced(store_path, referenced, dry_run)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::{Path, PathBuf};
     use tempfile::TempDir;
+
+    use crate::engine::codec;
+
+    fn legacy_path(store: &Path, hash: &ContentHash) -> PathBuf {
+        cas_store::layout_paths(store, &hash.0)
+            .expect("valid test hash")
+            .0
+    }
+
+    fn compressed_path(store: &Path, hash: &ContentHash) -> PathBuf {
+        cas_store::layout_paths(store, &hash.0)
+            .expect("valid test hash")
+            .1
+    }
+
+    fn write_legacy(store: &Path, hash: &ContentHash, data: &[u8]) {
+        let path = legacy_path(store, hash);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create legacy prefix");
+        }
+        fs::write(path, data).expect("write legacy object");
+    }
+
+    fn assert_integrity(result: Result<Vec<u8>, CasError>, needle: &str) {
+        match result {
+            Err(CasError::IntegrityFailure(message)) => {
+                assert!(
+                    message.contains(needle),
+                    "message {message:?} missing {needle:?}"
+                );
+            }
+            other => panic!("expected IntegrityFailure containing {needle:?}, got {other:?}"),
+        }
+    }
 
     #[test]
     fn hash_content_is_deterministic() {
@@ -502,10 +346,8 @@ mod tests {
 
     #[test]
     fn hash_content_differs_for_different_input() {
-        let data1 = b"hello";
-        let data2 = b"world";
-        let hash1 = hash_content(data1);
-        let hash2 = hash_content(data2);
+        let hash1 = hash_content(b"hello");
+        let hash2 = hash_content(b"world");
         assert_ne!(hash1, hash2);
     }
 
@@ -518,17 +360,24 @@ mod tests {
 
     #[test]
     fn verify_hash_rejects_mismatched_data() {
-        let data = b"original";
-        let hash = hash_content(data);
+        let hash = hash_content(b"original");
         assert!(!verify_hash(b"modified", &hash));
     }
 
     #[test]
-    fn object_path_uses_two_char_prefix() {
+    fn layout_paths_use_two_char_prefix_and_zst_subtree() {
         let store = Path::new("/tmp/store");
-        let hash = ContentHash("abcdef1234567890".to_string());
-        let path = object_path(store, &hash);
-        assert_eq!(path, Path::new("/tmp/store/ab/cdef1234567890"));
+        let hash = "abcdef1234567890";
+        let (legacy, compressed) = cas_store::layout_paths(store, hash).expect("valid hex hash");
+        assert_eq!(legacy, Path::new("/tmp/store/ab/cdef1234567890"));
+        assert_eq!(compressed, Path::new("/tmp/store/zst/ab/cdef1234567890"));
+    }
+
+    #[test]
+    fn layout_paths_reject_invalid_hash() {
+        let store = Path::new("/tmp/store");
+        assert!(cas_store::layout_paths(store, "ab").is_none());
+        assert!(cas_store::layout_paths(store, "zz/cd").is_none());
     }
 
     #[test]
@@ -551,18 +400,39 @@ mod tests {
     }
 
     #[test]
+    fn new_store_writes_only_compressed_layout() {
+        let store = TempDir::new().expect("Failed to create temp dir");
+        let data = b"compressed layout test";
+        let hash = hash_content(data);
+
+        store_object(store.path(), &hash, data).expect("Failed to store");
+
+        let compressed = compressed_path(store.path(), &hash);
+        let legacy = legacy_path(store.path(), &hash);
+        assert!(compressed.exists(), "compressed path must exist");
+        assert!(
+            !legacy.exists(),
+            "legacy raw path must stay absent for new writes"
+        );
+        let bytes = fs::read(&compressed).expect("read envelope");
+        assert_eq!(&bytes[..codec::MAGIC.len()], codec::MAGIC);
+        assert_eq!(load_object(store.path(), &hash).expect("load"), data);
+    }
+
+    #[test]
     fn store_object_is_idempotent() {
         let store = TempDir::new().expect("Failed to create temp dir");
         let data = b"idempotent test";
         let hash = hash_content(data);
 
-        // Store twice
         store_object(store.path(), &hash, data).expect("First store failed");
+        let first = fs::read(compressed_path(store.path(), &hash)).expect("read");
         store_object(store.path(), &hash, data).expect("Second store failed");
+        let second = fs::read(compressed_path(store.path(), &hash)).expect("read");
 
-        // Should still load correctly
-        let loaded = load_object(store.path(), &hash).expect("Failed to load");
-        assert_eq!(data, &loaded[..]);
+        assert_eq!(first, second);
+        assert_eq!(list_all_objects(store.path()).expect("list").len(), 1);
+        assert_eq!(load_object(store.path(), &hash).expect("load"), data);
     }
 
     #[test]
@@ -581,12 +451,9 @@ mod tests {
         let store = TempDir::new().expect("Failed to create temp dir");
         let hash = ContentHash("ee".repeat(32));
 
-        let result = load_object(store.path(), &hash);
-        assert!(result.is_err());
-
-        match result {
+        match load_object(store.path(), &hash) {
             Err(CasError::ObjectNotFound(h)) => assert_eq!(h, hash.to_string()),
-            _ => panic!("Expected ObjectNotFound error"),
+            other => panic!("expected ObjectNotFound, got {other:?}"),
         }
     }
 
@@ -596,15 +463,14 @@ mod tests {
         let data = b"duplicate content";
         let hash = hash_content(data);
 
-        // Store the same content twice
         store_object(store.path(), &hash, data).expect("First store failed");
         store_object(store.path(), &hash, data).expect("Second store failed");
 
-        // Verify only one file exists on disk
-        let path = object_path(store.path(), &hash);
-        assert!(path.exists());
-
-        // Load and verify content
+        let compressed = compressed_path(store.path(), &hash);
+        assert!(compressed.exists());
+        assert!(!legacy_path(store.path(), &hash).exists());
+        let all_files = list_all_objects(store.path()).expect("list");
+        assert_eq!(all_files, vec![hash.0.clone()]);
         let loaded = load_object(store.path(), &hash).expect("Failed to load");
         assert_eq!(data, &loaded[..]);
     }
@@ -615,12 +481,67 @@ mod tests {
         let data = b"nested directory test";
         let hash = hash_content(data);
 
-        // Store should create the prefix directory
         store_object(store.path(), &hash, data).expect("Failed to store");
 
-        let path = object_path(store.path(), &hash);
+        let path = compressed_path(store.path(), &hash);
         assert!(path.exists());
         assert!(path.parent().expect("No parent dir").exists());
+    }
+
+    #[test]
+    fn legacy_raw_fixture_still_loads() {
+        let store = TempDir::new().expect("Failed to create temp dir");
+        let data = b"legacy raw object bytes";
+        let hash = hash_content(data);
+        write_legacy(store.path(), &hash, data);
+
+        assert!(object_exists(store.path(), &hash));
+        assert_eq!(
+            list_all_objects(store.path()).expect("list"),
+            vec![hash.0.clone()]
+        );
+        assert_eq!(load_object(store.path(), &hash).expect("load legacy"), data);
+    }
+
+    #[test]
+    fn store_skips_existing_legacy_object_without_duplicate() {
+        let store = TempDir::new().expect("Failed to create temp dir");
+        let data = b"already legacy";
+        let hash = hash_content(data);
+        write_legacy(store.path(), &hash, data);
+
+        store_object(store.path(), &hash, data).expect("skip legacy store");
+
+        assert!(legacy_path(store.path(), &hash).exists());
+        assert!(
+            !compressed_path(store.path(), &hash).exists(),
+            "must not duplicate existing legacy object into zst"
+        );
+        assert_eq!(load_object(store.path(), &hash).expect("load"), data);
+    }
+
+    #[test]
+    fn mixed_store_loads_compressed_and_legacy_objects() {
+        let store = TempDir::new().expect("Failed to create temp dir");
+        let legacy_data = b"old raw content";
+        let compressed_data = b"new compressed content";
+        let legacy_hash = hash_content(legacy_data);
+        let compressed_hash = hash_content(compressed_data);
+        write_legacy(store.path(), &legacy_hash, legacy_data);
+        store_object(store.path(), &compressed_hash, compressed_data).expect("store");
+
+        assert!(legacy_path(store.path(), &legacy_hash).exists());
+        assert!(!compressed_path(store.path(), &legacy_hash).exists());
+        assert!(compressed_path(store.path(), &compressed_hash).exists());
+        assert!(!legacy_path(store.path(), &compressed_hash).exists());
+        assert_eq!(
+            load_object(store.path(), &legacy_hash).expect("load legacy"),
+            legacy_data
+        );
+        assert_eq!(
+            load_object(store.path(), &compressed_hash).expect("load compressed"),
+            compressed_data
+        );
     }
 
     #[test]
@@ -631,121 +552,230 @@ mod tests {
 
         store_object(store.path(), &hash, data).expect("Failed to store");
         let loaded = load_object(store.path(), &hash).expect("Failed to load");
-
-        // Verify the loaded data matches the original hash
         assert!(verify_hash(&loaded, &hash));
+    }
+
+    #[test]
+    fn corrupted_compressed_object_returns_integrity_failure_without_fallback() {
+        let store = TempDir::new().expect("Failed to create temp dir");
+        let data = b"corrupt compressed fixture\n".repeat(20);
+        let hash = hash_content(&data);
+        store_object(store.path(), &hash, &data).expect("store");
+        let compressed = compressed_path(store.path(), &hash);
+        let valid_legacy = legacy_path(store.path(), &hash);
+        fs::create_dir_all(valid_legacy.parent().expect("parent")).expect("mkdir");
+        fs::write(&valid_legacy, &data).expect("write valid legacy copy");
+
+        fs::write(&compressed, b"not an envelope").expect("corrupt compressed");
+        assert_integrity(load_object(store.path(), &hash), "envelope too short");
+
+        let mut truncated = codec::encode_object(&data);
+        truncated.truncate(codec::HEADER_SIZE + 2);
+        fs::write(&compressed, truncated).expect("write truncated envelope");
+        assert_integrity(
+            load_object(store.path(), &hash),
+            "zstd decompression failed",
+        );
+    }
+
+    #[test]
+    fn compressed_wrong_expected_hash_returns_integrity_failure() {
+        let store = TempDir::new().expect("Failed to create temp dir");
+        let data = b"wrong expected hash fixture\n".repeat(10);
+        let stored_hash = hash_content(&data);
+        store_object(store.path(), &stored_hash, &data).expect("store");
+        let wrong_hash = hash_content(b"different content");
+        fs::create_dir_all(
+            compressed_path(store.path(), &wrong_hash)
+                .parent()
+                .expect("parent"),
+        )
+        .expect("mkdir");
+        fs::copy(
+            compressed_path(store.path(), &stored_hash),
+            compressed_path(store.path(), &wrong_hash),
+        )
+        .expect("copy envelope");
+        assert_integrity(load_object(store.path(), &wrong_hash), "hash mismatch");
+    }
+
+    #[test]
+    fn legacy_raw_hash_mismatch_returns_integrity_failure() {
+        let store = TempDir::new().expect("Failed to create temp dir");
+        let data = b"expected legacy content";
+        let hash = hash_content(data);
+        fs::create_dir_all(legacy_path(store.path(), &hash).parent().expect("parent"))
+            .expect("mkdir");
+        fs::write(legacy_path(store.path(), &hash), b"tampered bytes").expect("write");
+
+        assert_integrity(load_object(store.path(), &hash), "hash mismatch");
     }
 
     #[test]
     fn list_all_objects_empty_store() {
         let store = TempDir::new().expect("Failed to create temp dir");
-        let objects = list_all_objects(store.path()).expect("Failed to list objects");
-        assert_eq!(objects.len(), 0);
+        let missing = store.path().join("missing");
+        assert_eq!(
+            list_all_objects(store.path()).expect("list"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            list_all_objects(&missing).expect("missing list"),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
-    fn list_all_objects_finds_stored_objects() {
+    fn list_all_objects_finds_stored_objects_sorted() {
         let store = TempDir::new().expect("Failed to create temp dir");
-
-        // Store three objects
         let data1 = b"first object";
         let data2 = b"second object";
         let data3 = b"third object";
-
         let hash1 = hash_content(data1);
         let hash2 = hash_content(data2);
         let hash3 = hash_content(data3);
 
-        store_object(store.path(), &hash1, data1).expect("Failed to store object 1");
-        store_object(store.path(), &hash2, data2).expect("Failed to store object 2");
-        store_object(store.path(), &hash3, data3).expect("Failed to store object 3");
+        store_object(store.path(), &hash1, data1).expect("store 1");
+        store_object(store.path(), &hash2, data2).expect("store 2");
+        store_object(store.path(), &hash3, data3).expect("store 3");
 
-        // List all objects
-        let objects = list_all_objects(store.path()).expect("Failed to list objects");
-
-        // Should find all three
-        assert_eq!(objects.len(), 3);
-        assert!(objects.contains(&hash1.0));
-        assert!(objects.contains(&hash2.0));
-        assert!(objects.contains(&hash3.0));
+        let mut expected = vec![hash1.0.clone(), hash2.0.clone(), hash3.0.clone()];
+        expected.sort();
+        assert_eq!(list_all_objects(store.path()).expect("list"), expected);
     }
 
     #[test]
-    fn delete_object_removes_file() {
+    fn list_all_objects_returns_sorted_union_of_both_layouts() {
+        let store = TempDir::new().expect("Failed to create temp dir");
+        let legacy_data = b"legacy side";
+        let compressed_data = b"compressed side";
+        let legacy_hash = hash_content(legacy_data);
+        let compressed_hash = hash_content(compressed_data);
+        write_legacy(store.path(), &legacy_hash, legacy_data);
+        store_object(store.path(), &compressed_hash, compressed_data).expect("store");
+        write_legacy(store.path(), &compressed_hash, compressed_data);
+
+        let mut expected = vec![legacy_hash.0.clone(), compressed_hash.0.clone()];
+        expected.sort();
+        assert_eq!(list_all_objects(store.path()).expect("list"), expected);
+    }
+
+    #[test]
+    fn list_all_objects_ignores_nested_non_prefix_dirs_safely() {
+        let store = TempDir::new().expect("Failed to create temp dir");
+        let stored_data = b"stored object";
+        let legacy_data = b"legacy object";
+        let stored_hash = hash_content(stored_data);
+        let legacy_hash = hash_content(legacy_data);
+        store_object(store.path(), &stored_hash, stored_data).expect("store");
+        write_legacy(store.path(), &legacy_hash, legacy_data);
+
+        fs::write(store.path().join("advisory-fixture"), b"x").expect("root file");
+        fs::create_dir_all(store.path().join("junk/nested")).expect("junk dir");
+        fs::write(store.path().join("junk/nested/file"), b"x").expect("junk file");
+        let legacy_prefix = legacy_path(store.path(), &legacy_hash)
+            .parent()
+            .expect("prefix")
+            .to_path_buf();
+        fs::create_dir_all(legacy_prefix.join("nested")).expect("nested prefix dir");
+        fs::write(legacy_prefix.join("nested/file"), b"x").expect("nested file");
+        let zst = store.path().join("zst");
+        fs::create_dir_all(zst.join("zz")).expect("non-hex zst dir");
+        fs::write(zst.join("zz/file"), b"x").expect("non-hex zst file");
+
+        let mut expected = vec![stored_hash.0.clone(), legacy_hash.0.clone()];
+        expected.sort();
+        assert_eq!(list_all_objects(store.path()).expect("list"), expected);
+    }
+
+    #[test]
+    fn delete_object_removes_file_and_cleans_dirs() {
         let store = TempDir::new().expect("Failed to create temp dir");
         let data = b"delete me";
         let hash = hash_content(data);
 
-        // Store the object
         store_object(store.path(), &hash, data).expect("Failed to store");
         assert!(object_exists(store.path(), &hash));
 
-        // Delete it
         let freed = delete_object(store.path(), &hash.0).expect("Failed to delete");
         assert!(freed > 0);
         assert!(!object_exists(store.path(), &hash));
+        assert!(!compressed_path(store.path(), &hash).exists());
+        assert!(!compressed_path(store.path(), &hash)
+            .parent()
+            .expect("prefix")
+            .exists());
+        assert!(
+            !store.path().join("zst").exists(),
+            "empty zst dir is cleaned"
+        );
     }
 
     #[test]
     fn delete_object_nonexistent_returns_zero() {
         let store = TempDir::new().expect("Failed to create temp dir");
         let hash = ContentHash("aa".repeat(32));
-
-        // Delete a non-existent object (idempotent)
-        let freed = delete_object(store.path(), &hash.0).expect("Failed to delete");
-        assert_eq!(freed, 0);
+        assert_eq!(delete_object(store.path(), &hash.0).expect("delete"), 0);
+        assert_eq!(delete_object(store.path(), "bad").expect("invalid"), 0);
     }
 
     #[test]
-    fn delete_object_cleans_empty_prefix_dir() {
+    fn delete_object_removes_both_layouts_and_returns_total_bytes() {
         let store = TempDir::new().expect("Failed to create temp dir");
-        let data = b"cleanup test";
+        let data = b"dual copy deletion";
         let hash = hash_content(data);
+        store_object(store.path(), &hash, data).expect("store compressed");
+        write_legacy(store.path(), &hash, data);
+        let raw_size = data.len() as u64;
+        let envelope_size = fs::metadata(compressed_path(store.path(), &hash))
+            .expect("metadata")
+            .len();
 
-        // Store the object
-        store_object(store.path(), &hash, data).expect("Failed to store");
+        let freed = delete_object(store.path(), &hash.0).expect("delete dual");
 
-        // Get the prefix directory
-        let prefix = &hash.0[..2];
-        let prefix_dir = store.path().join(prefix);
+        assert_eq!(freed, raw_size + envelope_size);
+        assert!(!legacy_path(store.path(), &hash).exists());
+        assert!(!compressed_path(store.path(), &hash).exists());
+        assert!(!store.path().join("zst").exists());
+        assert_eq!(delete_object(store.path(), &hash.0).expect("idempotent"), 0);
+    }
+
+    #[test]
+    fn delete_object_cleans_legacy_prefix_dir() {
+        let store = TempDir::new().expect("Failed to create temp dir");
+        let data = b"legacy cleanup";
+        let hash = hash_content(data);
+        write_legacy(store.path(), &hash, data);
+        let prefix_dir = legacy_path(store.path(), &hash)
+            .parent()
+            .expect("prefix")
+            .to_path_buf();
         assert!(prefix_dir.exists());
 
-        // Delete the object
-        delete_object(store.path(), &hash.0).expect("Failed to delete");
+        delete_object(store.path(), &hash.0).expect("delete legacy");
 
-        // Prefix directory should be cleaned up
         assert!(!prefix_dir.exists());
     }
 
     #[test]
     fn gc_unreferenced_removes_orphans() {
         let store = TempDir::new().expect("Failed to create temp dir");
-
-        // Store three objects
         let data1 = b"keep this one";
         let data2 = b"delete this";
         let data3 = b"delete this too";
-
         let hash1 = hash_content(data1);
         let hash2 = hash_content(data2);
         let hash3 = hash_content(data3);
+        store_object(store.path(), &hash1, data1).expect("store");
+        store_object(store.path(), &hash2, data2).expect("store");
+        store_object(store.path(), &hash3, data3).expect("store");
 
-        store_object(store.path(), &hash1, data1).expect("Failed to store");
-        store_object(store.path(), &hash2, data2).expect("Failed to store");
-        store_object(store.path(), &hash3, data3).expect("Failed to store");
-
-        // Only reference hash1
         let mut referenced = HashSet::new();
         referenced.insert(hash1.0.clone());
-
-        // Run GC
         let stats = gc_unreferenced(store.path(), &referenced, false).expect("GC failed");
 
-        // Should have removed 2 objects
         assert_eq!(stats.objects_removed, 2);
         assert!(stats.bytes_freed > 0);
-
-        // Verify hash1 still exists, hash2 and hash3 are gone
         assert!(object_exists(store.path(), &hash1));
         assert!(!object_exists(store.path(), &hash2));
         assert!(!object_exists(store.path(), &hash3));
@@ -754,35 +784,165 @@ mod tests {
     #[test]
     fn gc_unreferenced_dry_run_deletes_nothing() {
         let store = TempDir::new().expect("Failed to create temp dir");
-
-        // Store three objects
         let data1 = b"keep this one";
         let data2 = b"should not delete";
         let data3 = b"should not delete either";
-
         let hash1 = hash_content(data1);
         let hash2 = hash_content(data2);
         let hash3 = hash_content(data3);
+        store_object(store.path(), &hash1, data1).expect("store");
+        store_object(store.path(), &hash2, data2).expect("store");
+        store_object(store.path(), &hash3, data3).expect("store");
 
-        store_object(store.path(), &hash1, data1).expect("Failed to store");
-        store_object(store.path(), &hash2, data2).expect("Failed to store");
-        store_object(store.path(), &hash3, data3).expect("Failed to store");
-
-        // Only reference hash1
         let mut referenced = HashSet::new();
         referenced.insert(hash1.0.clone());
-
-        // Run dry-run GC
         let stats = gc_unreferenced(store.path(), &referenced, true).expect("GC failed");
 
-        // Should have counted 2 objects for removal
         assert_eq!(stats.objects_removed, 2);
         assert!(stats.bytes_freed > 0);
-
-        // Verify all objects still exist (dry run doesn't delete)
         assert!(object_exists(store.path(), &hash1));
         assert!(object_exists(store.path(), &hash2));
         assert!(object_exists(store.path(), &hash3));
+    }
+
+    struct BothLayoutGcFixture {
+        store: TempDir,
+        keep_compressed: &'static [u8],
+        keep_legacy: &'static [u8],
+        keep_compressed_hash: ContentHash,
+        keep_legacy_hash: ContentHash,
+        drop_compressed_hash: ContentHash,
+        drop_legacy_hash: ContentHash,
+        expected_bytes: u64,
+    }
+
+    fn setup_both_layout_gc_fixture() -> BothLayoutGcFixture {
+        let store = TempDir::new().expect("Failed to create temp dir");
+        let keep_compressed = b"keep compressed anchor";
+        let keep_legacy = b"keep legacy anchor";
+        let drop_compressed = b"drop compressed orphan";
+        let drop_legacy = b"drop legacy orphan";
+        let keep_compressed_hash = hash_content(keep_compressed);
+        let keep_legacy_hash = hash_content(keep_legacy);
+        let drop_compressed_hash = hash_content(drop_compressed);
+        let drop_legacy_hash = hash_content(drop_legacy);
+        store_object(store.path(), &keep_compressed_hash, keep_compressed).expect("store");
+        write_legacy(store.path(), &keep_legacy_hash, keep_legacy);
+        store_object(store.path(), &drop_compressed_hash, drop_compressed).expect("store");
+        write_legacy(store.path(), &drop_legacy_hash, drop_legacy);
+        let expected_bytes = fs::metadata(compressed_path(store.path(), &drop_compressed_hash))
+            .expect("metadata")
+            .len()
+            + drop_legacy.len() as u64;
+        BothLayoutGcFixture {
+            store,
+            keep_compressed,
+            keep_legacy,
+            keep_compressed_hash,
+            keep_legacy_hash,
+            drop_compressed_hash,
+            drop_legacy_hash,
+            expected_bytes,
+        }
+    }
+
+    fn assert_gc_orphans_present(fixture: &BothLayoutGcFixture) {
+        assert!(object_exists(
+            fixture.store.path(),
+            &fixture.drop_compressed_hash
+        ));
+        assert!(object_exists(
+            fixture.store.path(),
+            &fixture.drop_legacy_hash
+        ));
+    }
+
+    fn assert_gc_anchors_survive(fixture: &BothLayoutGcFixture) {
+        assert!(object_exists(
+            fixture.store.path(),
+            &fixture.keep_compressed_hash
+        ));
+        assert!(object_exists(
+            fixture.store.path(),
+            &fixture.keep_legacy_hash
+        ));
+        assert_eq!(
+            load_object(fixture.store.path(), &fixture.keep_compressed_hash)
+                .expect("load compressed"),
+            fixture.keep_compressed
+        );
+        assert_eq!(
+            load_object(fixture.store.path(), &fixture.keep_legacy_hash).expect("load legacy"),
+            fixture.keep_legacy
+        );
+    }
+
+    #[test]
+    fn gc_unreferenced_handles_both_layouts_with_dry_run_parity() {
+        let fixture = setup_both_layout_gc_fixture();
+        let mut referenced = HashSet::new();
+        referenced.insert(fixture.keep_compressed_hash.0.clone());
+        referenced.insert(fixture.keep_legacy_hash.0.clone());
+
+        let dry = gc_unreferenced(fixture.store.path(), &referenced, true).expect("dry GC");
+        assert_eq!(dry.objects_removed, 2);
+        assert_eq!(dry.bytes_freed, fixture.expected_bytes);
+        assert_gc_orphans_present(&fixture);
+
+        let real = gc_unreferenced(fixture.store.path(), &referenced, false).expect("real GC");
+        assert_eq!(real.objects_removed, dry.objects_removed);
+        assert_eq!(real.bytes_freed, dry.bytes_freed);
+        assert_gc_anchors_survive(&fixture);
+        assert!(!object_exists(
+            fixture.store.path(),
+            &fixture.drop_compressed_hash
+        ));
+        assert!(!object_exists(
+            fixture.store.path(),
+            &fixture.drop_legacy_hash
+        ));
+    }
+
+    #[test]
+    fn gc_unreferenced_removes_dual_copy_and_counts_both_bytes() {
+        let store = TempDir::new().expect("Failed to create temp dir");
+        let data = b"dual copy orphan";
+        let hash = hash_content(data);
+        store_object(store.path(), &hash, data).expect("store compressed");
+        write_legacy(store.path(), &hash, data);
+        let expected_bytes = fs::metadata(compressed_path(store.path(), &hash))
+            .expect("metadata")
+            .len()
+            + data.len() as u64;
+        let referenced = HashSet::new();
+
+        let dry = gc_unreferenced(store.path(), &referenced, true).expect("dry GC");
+        assert_eq!(dry.objects_removed, 1);
+        assert_eq!(dry.bytes_freed, expected_bytes);
+        let real = gc_unreferenced(store.path(), &referenced, false).expect("real GC");
+        assert_eq!(real.objects_removed, 1);
+        assert_eq!(real.bytes_freed, expected_bytes);
+        assert!(!legacy_path(store.path(), &hash).exists());
+        assert!(!compressed_path(store.path(), &hash).exists());
+    }
+
+    #[test]
+    fn compressible_fixture_is_smaller_on_disk_than_raw_content() {
+        let store = TempDir::new().expect("Failed to create temp dir");
+        let data = b"the quick brown fox jumps over the lazy dog\n".repeat(500);
+        let hash = hash_content(&data);
+
+        store_object(store.path(), &hash, &data).expect("store compressed");
+
+        let on_disk = fs::metadata(compressed_path(store.path(), &hash))
+            .expect("metadata")
+            .len();
+        assert!(
+            on_disk < data.len() as u64,
+            "expected compressed object {on_disk} < raw {}",
+            data.len()
+        );
+        assert_eq!(load_object(store.path(), &hash).expect("load"), data);
     }
 
     #[test]

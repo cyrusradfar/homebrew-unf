@@ -107,3 +107,23 @@ fn has_meta_table(conn: &Connection) -> Result<bool, DbError> {
     )?;
     Ok(count > 0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn dir_size_includes_compressed_objects_subtree() {
+        let store = TempDir::new().expect("store");
+        let objects = store.path().join("objects");
+        let legacy = objects.join("ab/rawobject");
+        let compressed = objects.join("zst/cd/compressedobject");
+        fs::create_dir_all(legacy.parent().expect("legacy parent")).expect("mkdir legacy");
+        fs::create_dir_all(compressed.parent().expect("compressed parent")).expect("mkdir zst");
+        fs::write(&legacy, vec![b'r'; 7]).expect("write legacy");
+        fs::write(&compressed, vec![b'z'; 11]).expect("write compressed");
+
+        assert_eq!(dir_size(&objects).expect("dir size"), 18);
+    }
+}
